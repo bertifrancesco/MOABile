@@ -30,6 +30,7 @@ import contextlib
 import csv
 import fcntl
 import io
+import itertools
 import os
 import pty
 import re
@@ -79,7 +80,7 @@ from textual.widgets import (
     TextArea,
 )
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 # What --help says. There are no options to document: everything this does is
 # chosen inside, with the keys. Printed rather than built with argparse, which
 # would be a dependency's worth of machinery for a program that takes nothing.
@@ -124,12 +125,6 @@ ANDROID_FRIDA_PS = "pgrep -f '[f]rida-server'"
 # and the selected app by pid_of(), off the same output, where comm is the
 # executable's full path, which is what iOS runs an app as.
 IOS_PS = "ps -A -o pid,comm"
-# What frida's iOS package carries, as it names the paths inside itself. The
-# agent is not optional: frida-server loads it from beside itself and is inert
-# without it. The /var/jb prefix is the package's own — a rootful jailbreak
-# drops it.
-IOS_FRIDA_FILES = ("/var/jb/usr/sbin/frida-server",
-                   "/var/jb/usr/lib/frida/frida-agent.dylib")
 # What the app list is asked for, in the order the tool prints them. The
 # executable and the path are the two answers that otherwise cost a glob grep
 # on the phone — seconds on a phone with a few hundred apps, and nothing at all
@@ -450,13 +445,6 @@ def client_objection_bin(ver: str) -> Path:
     return client_venv_dir(ver) / "bin" / "objection"
 
 
-def purge_client_venv(ver: str) -> bool:
-    vdir = client_venv_dir(ver)
-    existed = vdir.exists()
-    shutil.rmtree(vdir, ignore_errors=True)
-    return existed
-
-
 def purge_all_client_venvs() -> int:
     dirs = [d for d in CLIENTS_CACHE.iterdir() if d.is_dir()] if CLIENTS_CACHE.exists() else []
     for d in dirs:
@@ -480,7 +468,7 @@ async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = No
         vdir.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         if log_fn:
-            log_fn(f"[red]cannot create cache dir {vdir.parent}: {exc}")
+            log_fn(f"[red]cannot create cache dir {escape(str(vdir.parent))}: {escape(str(exc))}")
         return None
 
     has_uv = shutil.which("uv") is not None
@@ -494,7 +482,7 @@ async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = No
     if rc != 0:
         if log_fn:
             prefix = "uv venv" if has_uv else "venv creation"
-            log_fn(f"[red]{prefix} failed: {out.strip()}")
+            log_fn(f"[red]{prefix} failed: {escape(out.strip())}")
         return None
 
     async def run_pip(pkgs: list[str]) -> tuple[int, str]:
@@ -524,13 +512,13 @@ async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = No
         if rc == 0:
             installed = True
             if "objection" not in pkgs:
-                await run_pip(["objection"])
+                await run_pip([pkgs[0], "objection"])
             break
         last_err = out.strip()
 
     if not installed or not frida_bin.exists():
         if log_fn:
-            log_fn(f"[red]failed to install frida {ver} client: {last_err}")
+            log_fn(f"[red]failed to install frida {ver} client: {escape(last_err)}")
         return None
 
     if log_fn:
@@ -676,7 +664,7 @@ def pid_of(lines: list[str], exe: str, bundle: str = "") -> str | None:
         pat = rf"\s*(\d+)\s+(?:/private)?(?:/var/jb)?{re.escape(b_clean)}/{re.escape(exe)}$"
         return next((m.group(1) for line in lines if (m := re.match(pat, line.rstrip()))), None)
     return next((m.group(1) for line in lines
-                 if (m := re.match(rf"\s*(\d+)\s+\S*/{re.escape(exe)}$", line.rstrip()))),
+                 if (m := re.match(rf"\s*(\d+)\s+/.*/{re.escape(exe)}$", line.rstrip()))),
                 None)
 
 
@@ -821,7 +809,7 @@ class TerminalPane(Widget):
         # first, whose pty nobody ever reads or closes.
         self.starting = False
         self.exited: int | None = None
-        self.vt: pyte.Screen | None = None
+        self.vt: pyte.HistoryScreen | None = None
         self.stream: pyte.ByteStream | None = None
         self._styles: dict[tuple, Style] = {}
         self.history_offset: int = 0
@@ -858,6 +846,8 @@ class TerminalPane(Widget):
         The label is for when the real command line is machinery — the shell's
         PS1 setup, say, which nobody wants to read in a log or a title.
         """
+        if self.exited is not None:
+            self._teardown()
         if self.running or self.starting:
             self.panel.write("[yellow]a tool is already running in this panel")
             return
@@ -902,7 +892,7 @@ class TerminalPane(Widget):
             return
         self.fd = master
         asyncio.get_running_loop().add_reader(master, self._readable)
-        self.panel.write(f"[dim]$ {self.label}   (f8 leaves the pane)")
+        self.panel.write(f"[dim]$ {escape(self.label)}   (f8 leaves the pane)")
         self.border_subtitle = " [dim]f8: leave pane[/] "
         self.focus()
 
@@ -936,8 +926,6 @@ class TerminalPane(Widget):
         reap(self.proc)
         self.proc = None
         self.starting = False
-        if self.vt is not None:
-            self.panel.last_terminal_output = self.get_history_text()
         if self.vt is not None and not was_paused:
             # The one place a tool's exit is reported: both ways out of a tool
             # come through here, and each used to write a line of its own.
@@ -965,11 +953,7 @@ class TerminalPane(Widget):
                 lines.append(line)
         for line in self.vt.display:
             lines.append(line.rstrip())
-        while lines and not lines[0]:
-            lines.pop(0)
-        while lines and not lines[-1]:
-            lines.pop()
-        return "\n".join(lines)
+        return "\n".join(lines).strip("\n")
 
     def _readable(self) -> None:
         try:
@@ -1035,14 +1019,8 @@ class TerminalPane(Widget):
 
     @property
     def current_history_start(self) -> int:
-        if not self.vt:
-            return 0
-        all_rows = self.get_all_rows()
-        total = len(all_rows)
-        lines = self.vt.lines
-        top_rows_len = max(0, total - lines)
-        offset = min(self.history_offset, top_rows_len)
-        return max(0, total - lines - offset)
+        top = self.max_history_offset
+        return max(0, top - min(self.history_offset, top))
 
     @property
     def selection_bounds(self) -> tuple[int, int, int, int] | None:
@@ -1057,11 +1035,11 @@ class TerminalPane(Widget):
         if not self.vt:
             return []
         lines = self.vt.lines
-        if self.history_offset == 0:
+        if self.history_offset == 0 or not self.max_history_offset:
             return [self.vt.buffer[y] for y in range(lines)]
-        all_rows = self.get_all_rows()
         start = self.current_history_start
-        return all_rows[start:start + lines]
+        hist = list(itertools.islice(self.vt.history.top, start, start + lines))
+        return hist + [self.vt.buffer[y] for y in range(lines - len(hist))]
 
     def get_selected_text(self) -> str:
         if not (sel := self.selection_bounds) or not self.vt:
@@ -1080,7 +1058,7 @@ class TerminalPane(Widget):
             ).rstrip()
             extracted.append(line_str)
 
-        return "\n".join(extracted).strip()
+        return "\n".join(extracted).strip("\n")
 
     def scroll_up(self, count: int = 3, **kwargs: Any) -> None:  # type: ignore[override]
         if not self.vt:
@@ -1114,21 +1092,21 @@ class TerminalPane(Widget):
         else:
             self.border_subtitle = ""
 
+    def _mouse_cell(self, event: events.MouseEvent) -> tuple[int, int]:
+        assert self.vt
+        adj_x = event.x - self.content_offset.x
+        adj_y = event.y - self.content_offset.y
+        x = max(0, min(adj_x, self.vt.columns - 1))
+        y = self.current_history_start + max(0, min(adj_y, self.vt.lines - 1))
+        return x, y
+
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         if self.running:
             event.stop()
             event.prevent_default()
             self.scroll_up(3)
             if self._selecting and self.vt:
-                offset_x = self.content_offset.x
-                offset_y = self.content_offset.y
-                cols = self.vt.columns
-                rows = len(self.get_visible_rows())
-                adj_y = event.y - offset_y
-                adj_x = event.x - offset_x
-                x = max(0, min(adj_x, cols - 1))
-                y = self.current_history_start + max(0, min(adj_y, rows - 1))
-                self.selection_end = (x, y)
+                self.selection_end = self._mouse_cell(event)
                 self.refresh()
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
@@ -1137,57 +1115,34 @@ class TerminalPane(Widget):
             event.prevent_default()
             self.scroll_down(3)
             if self._selecting and self.vt:
-                offset_x = self.content_offset.x
-                offset_y = self.content_offset.y
-                cols = self.vt.columns
-                rows = len(self.get_visible_rows())
-                adj_y = event.y - offset_y
-                adj_x = event.x - offset_x
-                x = max(0, min(adj_x, cols - 1))
-                y = self.current_history_start + max(0, min(adj_y, rows - 1))
-                self.selection_end = (x, y)
+                self.selection_end = self._mouse_cell(event)
                 self.refresh()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if not self.running or not self.vt or event.button != 1:
             return
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        rows = len(self.get_visible_rows())
-        cols = self.vt.columns
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
-        if adj_y < 0 or adj_y >= rows:
+        adj_y = event.y - self.content_offset.y
+        if adj_y < 0 or adj_y >= self.vt.lines:
             return
         self.focus()
         with contextlib.suppress(Exception):
             self.capture_mouse()
         self._selecting = True
-        x = max(0, min(adj_x, cols - 1))
-        y = self.current_history_start + adj_y
-        self.selection_start = (x, y)
-        self.selection_end = (x, y)
+        cell = self._mouse_cell(event)
+        self.selection_start = cell
+        self.selection_end = cell
         self.refresh()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if not self._selecting or not self.vt:
             return
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        rows = len(self.get_visible_rows())
-        cols = self.vt.columns
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
+        rows = self.vt.lines
+        adj_y = event.y - self.content_offset.y
         if adj_y < 0:
-            step = max(1, -adj_y)
-            self.scroll_up(step)
+            self.scroll_up(max(1, -adj_y))
         elif adj_y >= rows:
-            step = max(1, adj_y - rows + 1)
-            self.scroll_down(step)
-        rows = len(self.get_visible_rows())
-        x = max(0, min(adj_x, cols - 1))
-        y = self.current_history_start + max(0, min(adj_y, rows - 1))
-        self.selection_end = (x, y)
+            self.scroll_down(max(1, adj_y - rows + 1))
+        self.selection_end = self._mouse_cell(event)
         self.refresh()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
@@ -1196,15 +1151,7 @@ class TerminalPane(Widget):
         with contextlib.suppress(Exception):
             self.release_mouse()
         self._selecting = False
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        cols = self.vt.columns
-        rows = len(self.get_visible_rows())
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
-        x = max(0, min(adj_x, cols - 1))
-        y = self.current_history_start + max(0, min(adj_y, rows - 1))
-        self.selection_end = (x, y)
+        self.selection_end = self._mouse_cell(event)
         if self.selection_start != self.selection_end:
             text = self.get_selected_text()
             if text:
@@ -1228,25 +1175,6 @@ class TerminalPane(Widget):
                 os.write(self.fd, event.text.encode("utf-8"))
 
     def on_key(self, event: events.Key) -> None:
-        if self.exited is not None:
-            if event.key.lower() == "ctrl+c":
-                code = self.exited
-                cmd = self.command
-                plain_text = self.get_history_text() or self.render().plain.strip()
-                self._teardown()
-                self.app.copy_to_clipboard(plain_text)
-                self.app.notify(f"copied terminal output ({len(plain_text)} chars)")
-                self.app.push_screen(TextViewerScreen(
-                    f"Terminal error · {cmd} (exit code {code})", plain_text
-                ))
-                event.stop()
-                event.prevent_default()
-                return
-            self._teardown()
-            if event.key.lower() in ("escape", "enter", "space", "q", "f8"):
-                event.stop()
-                event.prevent_default()
-            return
         if event.key.lower() in ("shift+pageup", "shift+page_up"):
             self.scroll_up(max(1, self.size.height // 2))
             event.stop()
@@ -1293,6 +1221,25 @@ class TerminalPane(Widget):
             self.clear_selection()
             event.stop()
             event.prevent_default()
+            return
+        if self.exited is not None:
+            if event.key.lower() == "ctrl+c":
+                code = self.exited
+                cmd = self.command
+                plain_text = self.get_history_text() or self.render().plain.strip()
+                self._teardown()
+                self.app.copy_to_clipboard(plain_text)
+                self.app.notify(f"copied terminal output ({len(plain_text)} chars)")
+                self.app.push_screen(TextViewerScreen(
+                    f"Terminal error · {cmd} (exit code {code})", plain_text
+                ))
+                event.stop()
+                event.prevent_default()
+                return
+            self._teardown()
+            if event.key.lower() in ("escape", "enter", "space", "q", "f8"):
+                event.stop()
+                event.prevent_default()
             return
         # f8 first: this handler stops every key before bindings are looked at,
         # so the way out of the pane has to be let through here or it is eaten
@@ -1632,7 +1579,6 @@ class AskScreen(ModalScreen[str | None]):
         self._draft: str | None = None
         if self.history and self.value.strip() and self.value.strip() == self.history[-1]:
             self._history_idx = len(self.history) - 1
-            self._draft = self.value
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
@@ -1669,7 +1615,10 @@ class AskScreen(ModalScreen[str | None]):
 
     def action_history_next(self) -> None:
         """Recall next entry in history (down arrow)."""
-        if not self.history or self._history_idx >= len(self.history):
+        if not self.history:
+            return
+        limit = len(self.history) if self._draft is not None else len(self.history) - 1
+        if self._history_idx >= limit:
             return
         answer = self.query_one("#answer", Input)
         self._history_idx += 1
@@ -1678,6 +1627,13 @@ class AskScreen(ModalScreen[str | None]):
         else:
             answer.value = self.history[self._history_idx]
         answer.action_end()
+
+    def add(self, token: str) -> None:
+        """Append an argument, leaving the cursor after it."""
+        answer = self.query_one("#answer", Input)
+        answer.value = f"{answer.value.strip()} {token}".strip()
+        answer.action_end()
+        answer.focus()
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
@@ -1721,13 +1677,6 @@ class FridaArgsScreen(AskScreen):
         # reads it back off the screen to remember it for next time.
         self.local_dir = local_dir
 
-    def add(self, token: str) -> None:
-        """Append an argument, leaving the cursor after it."""
-        answer = self.query_one("#answer", Input)
-        answer.value = f"{answer.value.strip()} {token}".strip()
-        answer.action_end()
-        answer.focus()
-
     @work
     async def action_pick_local(self) -> None:
         if path := await self.app.push_screen_wait(ScriptScreen(self.local_dir)):
@@ -1763,13 +1712,6 @@ class ObjectionArgsScreen(AskScreen):
     ) -> None:
         super().__init__(title, value, hint, history=history)
         self.local_dir = local_dir
-
-    def add(self, token: str) -> None:
-        """Append an argument, leaving the cursor after it."""
-        answer = self.query_one("#answer", Input)
-        answer.value = f"{answer.value.strip()} {token}".strip()
-        answer.action_end()
-        answer.focus()
 
     @work
     async def action_pick_local(self) -> None:
@@ -2216,13 +2158,12 @@ class FilesScreen(ModalScreen[None]):
         self.device.reload()
 
     def action_push(self) -> None:
-        # Whatever the cursor is on, or the directory itself: adb copies both.
-        picked = self.host.highlighted()
-        self.transfer("push", self.host.child(picked) if picked else self.host.path)
+        if picked := self.host.highlighted():
+            self.transfer("push", self.host.child(picked))
 
     def action_pull(self) -> None:
-        picked = self.device.highlighted()
-        self.transfer("pull", self.device.child(picked) if picked else self.device.path)
+        if picked := self.device.highlighted():
+            self.transfer("pull", self.device.child(picked))
 
     @work(group="edit")
     async def action_app_dir(self) -> None:
@@ -2479,8 +2420,7 @@ class CodeshareScreen(ModalScreen[str | None]):
         self.pages = 1
         self.found: list[Script] = []
         self.found_for: str | None = None
-        self.browse_scripts: list[Script] = []
-        self.browse_server_page = 0
+        self.browse_pages: dict[int, list[Script]] = {}
         self.site_pages = 1
 
     def compose(self) -> ComposeResult:
@@ -2498,8 +2438,7 @@ class CodeshareScreen(ModalScreen[str | None]):
     @on(Input.Submitted, "#needle")
     def search(self, event: Input.Submitted) -> None:
         self.needle, self.page = event.value.strip(), 1
-        self.browse_scripts = []
-        self.browse_server_page = 0
+        self.browse_pages.clear()
         self.query_one("#hits", ListView).focus()
         self.load()
 
@@ -2514,10 +2453,7 @@ class CodeshareScreen(ModalScreen[str | None]):
             window = scripts[(self.page - 1) * CODESHARE_PAGE:self.page * CODESHARE_PAGE]
         else:
             self.pages = self.site_pages
-            p_start, p_end = (self.page - 1) * CODESHARE_PAGE, self.page * CODESHARE_PAGE
-            window = self.browse_scripts[p_start:p_end]
-            if not window and self.browse_scripts:
-                window = self.browse_scripts[-CODESHARE_PAGE:]
+            window = scripts
         self.query_one("#where", Static).update(
             f"[b]{escape(self.label())}[/]  ·  page {self.page}/{self.pages}"
             f"  ·  {len(scripts)} scripts"
@@ -2563,10 +2499,8 @@ class CodeshareScreen(ModalScreen[str | None]):
             self.found, self.found_for = scripts, self.needle
             return scripts
 
-        needed_server_page = self.page
-        if (self.browse_server_page < needed_server_page
-                and self.browse_server_page < self.site_pages):
-            url = f"{CODESHARE}/browse?page={needed_server_page}"
+        if self.page not in self.browse_pages and self.page <= self.site_pages:
+            url = f"{CODESHARE}/browse?page={self.page}"
             rc, out = await sh("curl", "-fsSL", url, timeout=30)
             if rc != 0:
                 lv = self.query_one("#hits", ListView)
@@ -2577,11 +2511,11 @@ class CodeshareScreen(ModalScreen[str | None]):
                 where.update(f"[red]codeshare unreachable[/]  [dim]{escape(url)}[/]")
                 return None
             scripts, site_pages = parse_codeshare(out)
-            self.browse_scripts.extend(scripts)
-            self.browse_server_page = needed_server_page
+            self.browse_pages[self.page] = scripts
             self.site_pages = max(site_pages, self.site_pages)
-        self.found = self.browse_scripts
-        return self.browse_scripts
+        page_scripts = self.browse_pages.get(self.page, [])
+        self.found = page_scripts
+        return page_scripts
 
     def label(self) -> str:
         return f"search {self.needle}" if self.needle else "browse"
@@ -2603,8 +2537,7 @@ class CodeshareScreen(ModalScreen[str | None]):
 
     def action_reload(self) -> None:
         self.found_for = None            # force the download again
-        self.browse_scripts = []
-        self.browse_server_page = 0
+        self.browse_pages.clear()
         self.load()
 
     def action_close(self) -> None:
@@ -2684,10 +2617,12 @@ class LogPane(RichLog):
         if not self.has_selection or not (sel := self.selection_bounds):
             return ""
         x0, y0, x1, y1 = sel
-        if not self.lines:
+        if not self.lines or y0 >= len(self.lines):
             return ""
-        y0 = max(0, min(y0, len(self.lines) - 1))
-        y1 = max(0, min(y1, len(self.lines) - 1))
+        y0 = max(0, y0)
+        if y1 >= len(self.lines):
+            y1 = len(self.lines) - 1
+            x1 = len(self.lines[y1].text)
         extracted: list[str] = []
         for y in range(y0, y1 + 1):
             line_str = self.lines[y].text.rstrip()
@@ -2716,42 +2651,37 @@ class LogPane(RichLog):
         super().clear()
         return self
 
+    def _mouse_cell(self, event: events.MouseEvent) -> tuple[int, int]:
+        adj_x = event.x - self.content_offset.x
+        adj_y = event.y - self.content_offset.y
+        h = max(1, self.scrollable_content_region.height)
+        return max(0, adj_x), self.scroll_offset.y + max(0, min(adj_y, h - 1))
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button != 1:
             return
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
+        adj_y = event.y - self.content_offset.y
         h = max(1, self.scrollable_content_region.height)
         if adj_y < 0 or adj_y >= h:
             return
         with contextlib.suppress(Exception):
             self.capture_mouse()
         self._selecting = True
-        scroll_y = self.scroll_offset.y
-        y = scroll_y + adj_y
-        self.selection_start = (max(0, adj_x), y)
-        self.selection_end = (max(0, adj_x), y)
+        cell = self._mouse_cell(event)
+        self.selection_start = cell
+        self.selection_end = cell
         self.refresh()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if not self._selecting:
             return
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
+        adj_y = event.y - self.content_offset.y
         h = max(1, self.scrollable_content_region.height)
         if adj_y < 0:
-            step = max(1, -adj_y)
-            self.scroll_relative(y=-step, animate=False)
+            self.scroll_relative(y=-max(1, -adj_y), animate=False)
         elif adj_y >= h:
-            step = max(1, adj_y - h + 1)
-            self.scroll_relative(y=step, animate=False)
-        scroll_y = self.scroll_offset.y
-        y = scroll_y + max(0, min(adj_y, h - 1))
-        self.selection_end = (max(0, adj_x), y)
+            self.scroll_relative(y=max(1, adj_y - h + 1), animate=False)
+        self.selection_end = self._mouse_cell(event)
         self.refresh()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
@@ -2760,14 +2690,7 @@ class LogPane(RichLog):
         with contextlib.suppress(Exception):
             self.release_mouse()
         self._selecting = False
-        offset_x = self.content_offset.x
-        offset_y = self.content_offset.y
-        adj_x = event.x - offset_x
-        adj_y = event.y - offset_y
-        h = max(1, self.scrollable_content_region.height)
-        scroll_y = self.scroll_offset.y
-        y = scroll_y + max(0, min(adj_y, h - 1))
-        self.selection_end = (max(0, adj_x), y)
+        self.selection_end = self._mouse_cell(event)
         if self.selection_start != self.selection_end:
             text = self.get_selected_text()
             if text:
@@ -2778,27 +2701,20 @@ class LogPane(RichLog):
             self.selection_end = None
         self.refresh()
 
-    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+    def _scroll_select(self, event: events.MouseEvent, step: int) -> None:
         if self._selecting:
-            self.scroll_relative(y=-3, animate=False)
-            scroll_y = self.scroll_offset.y
-            h = max(1, self.scrollable_content_region.height)
-            y = scroll_y + max(0, min(event.y, h - 1))
+            self.scroll_relative(y=step, animate=False)
+            _, y = self._mouse_cell(event)
             self.selection_end = (self.selection_end[0] if self.selection_end else 0, y)
             self.refresh()
             event.stop()
             event.prevent_default()
 
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._scroll_select(event, -3)
+
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        if self._selecting:
-            self.scroll_relative(y=3, animate=False)
-            scroll_y = self.scroll_offset.y
-            h = max(1, self.scrollable_content_region.height)
-            y = scroll_y + max(0, min(event.y, h - 1))
-            self.selection_end = (self.selection_end[0] if self.selection_end else 0, y)
-            self.refresh()
-            event.stop()
-            event.prevent_default()
+        self._scroll_select(event, 3)
 
     def on_key(self, event: events.Key) -> None:
         if event.key.lower() == "escape" and self.has_selection:
@@ -2862,7 +2778,6 @@ class DevicePanel(Vertical):
         self.log_keep = ""
         self.log_filter: str = ""
         self.log_history: list[str] = []
-        self.last_terminal_output: str | None = None
         self._detected_server_path: str | None = None
         self.frida_version: str | None = None
         # Streams asked for whose process is not up yet. The spawn is a worker,
@@ -3053,20 +2968,27 @@ class DevicePanel(Vertical):
 
     async def push_as_root(self, local: str, remote: str) -> tuple[int, str]:
         """Land the file where the login user can write, then move it as root."""
-        staged = f"{self.staging_dir}/{Path(local).name}"
+        name = Path(local).name
+        if name.lower() in {"library", "documents", "media", "containers", "downloads"}:
+            staged = f"{self.staging_dir}/.moabile-{os.getpid()}-{name}"
+            r = remote.rstrip("/")
+            dest = remote if r.endswith(f"/{name}") else f"{r}/{name}"
+        else:
+            staged = f"{self.staging_dir}/{name}"
+            dest = remote
         rc, out = await self.copy_in(local, staged)
         if rc != 0:
             return rc, out
-        parent = remote.rsplit("/", 1)[0]
+        parent = dest.rsplit("/", 1)[0]
         if parent:
             await self.run(f"mkdir -p {shlex.quote(parent)}")
-        rc, out = await self.run(f"mv {shlex.quote(staged)} {shlex.quote(remote)}")
+        rc, out = await self.run(f"mv {shlex.quote(staged)} {shlex.quote(dest)}")
         if rc != 0:
             # Never leave the staged copy behind: it is the whole file, sitting
             # in a directory nobody asked for it to be in.
-            await self.run(f"rm -f {shlex.quote(staged)}")
-            return rc, out.strip() or f"could not move {staged} to {remote}"
-        return 0, f"{local} -> {remote} (staged in {self.staging_dir}, moved as root)"
+            await self.run(f"rm -rf {shlex.quote(staged)}")
+            return rc, out.strip() or f"could not move {staged} to {dest}"
+        return 0, f"{local} -> {dest} (staged in {self.staging_dir}, moved as root)"
 
     async def pull(self, remote: str, local: str) -> tuple[int, str]:
         """Copy device -> host. (exit code, what to report)."""
@@ -3374,6 +3296,7 @@ class DevicePanel(Vertical):
         await self.do_purge(verbose=True, log_prefix="removed")
         if choice == "a":
             cleaned = purge_all_client_venvs()
+            self.prune_cache("")
             self.write(f"[dim]removed {cleaned} local frida client environment(s)")
 
     async def ensure_frida(self, custom_ver: str = "") -> bool:
@@ -3419,7 +3342,10 @@ class DevicePanel(Vertical):
                     extra=("c", "download and install a specific frida version"),
                 ))
                 if not choice:
-                    return await self.launch_server("the frida-server already on the device")
+                    ok = await self.launch_server("the frida-server already on the device")
+                    if ok:
+                        await self.warn_drift()
+                    return ok
             else:
                 choice = await self.mob.push_screen_wait(ConfirmScreen(
                     f"frida-server is not on {self.serial}",
@@ -3436,8 +3362,10 @@ class DevicePanel(Vertical):
                 ))
                 if not chosen or not chosen.strip():
                     return False
-                ver = chosen.strip()
-                self.frida_version = ver
+                ver = chosen.strip().lstrip("vV")
+                if not re.fullmatch(r"\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)?", ver):
+                    self.fail(f"invalid frida version: {chosen.strip()!r}")
+                    return False
                 self.write(f"custom  [b]frida {ver}[/] · device [b]{escape(self.cpu)}[/]"
                            f" -> server [b]{self.frida_platform}-{arch}[/]")
         else:
@@ -3469,7 +3397,8 @@ class DevicePanel(Vertical):
         """
         _, out = await sh("frida", "--version")
         here = re.search(r"\d+(?:\.\d+)+", out)
-        _, out = await self.run(f"{self.server_path} --version")
+        srv = getattr(self, "_detected_server_path", None) or self.server_path
+        _, out = await self.run(f"{srv} --version")
         there = re.search(r"\d+(?:\.\d+)+", out)
         if there:
             self.frida_version = there.group()
@@ -3487,7 +3416,8 @@ class DevicePanel(Vertical):
         """(local file, where it goes on the device) for everything frida needs."""
         raise NotImplementedError
 
-    def prune_cache(self, ver: str) -> None:
+    @staticmethod
+    def prune_cache(ver: str) -> None:
         """Keep one version's worth. The server has to match the local client
         exactly, so a build for a frida that has since been upgraded past will
         never be pushed again — and each one is tens of megabytes.
@@ -3501,8 +3431,13 @@ class DevicePanel(Vertical):
             CACHE.mkdir(parents=True, exist_ok=True)
         except OSError:
             return
+        keep = {ver} if ver else set()
+        if CLIENTS_CACHE.exists():
+            keep |= {d.name.removeprefix("frida-") for d in CLIENTS_CACHE.iterdir() if d.is_dir()}
         for stale in CACHE.iterdir():
-            if stale.name == "clients" or f"-{ver}-" in stale.name or f"_{ver}_" in stale.name:
+            if stale.name == "clients" or any(
+                f"-{v}-" in stale.name or f"_{v}_" in stale.name for v in keep
+            ):
                 continue
             if stale.is_dir():
                 shutil.rmtree(stale, ignore_errors=True)
@@ -3604,16 +3539,19 @@ class DevicePanel(Vertical):
 
     @work
     async def _stream(self, name: str, cmd: tuple[str, ...], keep: str = "") -> None:
-        def wanted(line: str) -> bool:
-            if keep and keep not in line:
-                return False
-            return not (self.log_filter and self.log_filter.lower() not in line.lower())
-
         # A filter that keeps nothing looks exactly like a device with nothing
         # to say, and on the ios syslog it is usually neither: the unified
         # log's debug and info entries never reach that relay at all. Counted
         # so it can be said once, after enough has gone by to mean something.
         seen = kept = 0
+
+        def wanted(line: str) -> bool:
+            nonlocal kept
+            if keep and keep not in line:
+                return False
+            kept += 1
+            return not (self.log_filter and self.log_filter.lower() not in line.lower())
+
         self.said_ok(f"{name}-quiet")     # a stream restarted is news again
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -3647,7 +3585,6 @@ class DevicePanel(Vertical):
                 for raw in lines:
                     seen += 1
                     if wanted(line := raw.decode(errors="replace").rstrip()):
-                        kept += 1
                         buffer.append(line)
                 if keep and not kept and seen > 300:
                     self.say_once(f"{name}-quiet",
@@ -3763,7 +3700,7 @@ class AndroidPanel(DevicePanel):
                     await proc.wait()
                     err = f"{target}: timed out after 600s".encode()
             size = part.stat().st_size
-            if proc.returncode or not size:
+            if proc.returncode or (not size and err.strip()):
                 return 1, (err.decode(errors="replace").strip()
                            or f"{target}: unreadable even as root")
             part.replace(dest)
@@ -3850,13 +3787,11 @@ class AndroidPanel(DevicePanel):
             self.write("uninstall com.google.android.art update...")
             rc, out = await self.adb("shell", "pm", "uninstall", "com.google.android.art")
             if rc != 0 and self.root:
-                rc, out = await self.adb(
-                    "shell", "su", "-c", "pm uninstall com.google.android.art"
-                )
-            self.write(f"uninstall result: {out.strip() or 'done'}")
+                rc, out = await self.su("pm uninstall com.google.android.art")
+            self.write(f"uninstall result: {escape(out.strip()) or 'done'}")
             self.write("rebooting device...")
             if self.root:
-                await self.adb("shell", "su", "-c", "reboot")
+                await self.su("reboot")
             else:
                 await self.adb("shell", "reboot")
             return False
@@ -3871,7 +3806,7 @@ class AndroidPanel(DevicePanel):
         self.write(f"clear   [b]{escape(self.package)}[/] (pm clear)...")
         rc, out = await self.adb("shell", "pm", "clear", self.package)
         if rc != 0 and self.root:
-            rc, out = await self.adb("shell", "su", "-c", f"pm clear {shlex.quote(self.package)}")
+            rc, out = await self.su(f"pm clear {shlex.quote(self.package)}")
         if rc == 0 and "success" in out.lower():
             self.write(f"[dim]cleared app data for {escape(self.package)}")
             return True
@@ -4417,7 +4352,8 @@ class IosPanel(DevicePanel):
                     asked += 1
                     if asked > 1:          # asked again: the one we gave is wrong
                         return last_line(said) or "the password was refused"
-                    os.write(primary, password.encode() + b"\r")
+                    with contextlib.suppress(OSError):
+                        os.write(primary, password.encode() + b"\r")
                     said, seen = "", -1
                 was_off = off
                 if proc.poll() is not None:
@@ -4687,7 +4623,8 @@ class IosPanel(DevicePanel):
         self.border_subtitle = (f"{model} · ios {version} · "
                                 + ("[$success]ssh root[/]" if self.root else "[$error]no ssh[/]"))
         if self.root:
-            self.write(f"[green]ssh: root on {self.ssh_user}@{self.ssh_host}:{self.ssh_port}"
+            who_host = escape(f"{self.ssh_user}@{self.ssh_host}:{self.ssh_port}")
+            self.write(f"[green]ssh: root on {who_host}"
                        + (f" · rootless jailbreak, {self.jb}[/]" if self.jb else "[/]"))
         else:
             self.write(f"[red]ssh: no root as {escape(self.ssh_user)}"
@@ -5065,7 +5002,8 @@ class IosPanel(DevicePanel):
         # The tunnel and the multiplexed master belong to the old login.
         await self.drop_tunnel()
         self.ssh_user, self.ssh_host, self.ssh_port = user, host, int(port)
-        self.write(f"ssh login [b]{self.ssh_user}@{self.ssh_host}:{self.ssh_port}[/]"
+        who_login = escape(f"{self.ssh_user}@{self.ssh_host}:{self.ssh_port}")
+        self.write(f"ssh login [b]{who_login}[/]"
                    + ("" if user == "root" else "  [dim]— commands go through sudo[/]"))
         # A login this panel has not used yet starts from the default again,
         # and nothing said about the last one is news held over this one.
@@ -5243,6 +5181,30 @@ class IosPanel(DevicePanel):
 
         return [(server_local, remote_server), (agent_local, remote_agent)]
 
+    @staticmethod
+    def _extract_plists(out: str) -> list[str]:
+        seen: dict[str, str] = {}
+        for ln in out.splitlines():
+            if (
+                "Permission denied" not in ln
+                and "No such file" not in ln
+                and (m := re.search(r"(/[^:\r\n]*?\.plist)\b", ln.strip()))
+                and "*" not in (p := m.group(1))
+            ):
+                seen.setdefault(p.removeprefix("/private"), p)
+        return list(seen.values())
+
+    async def _first_matching_plist_dir(self, found: list[str]) -> str:
+        if len(found) > 1:
+            for p in found:
+                _, out_p = await self.run(
+                    f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
+                )
+                if f'"{self.package}"' in out_p or f'=> {self.package}' in out_p:
+                    return p.rsplit("/", 1)[0]
+            return ""
+        return found[0].rsplit("/", 1)[0] if found else ""
+
     async def dir_holding(self, plists: str) -> str:
         """The directory of the first plist naming the selected package, or "".
 
@@ -5261,10 +5223,7 @@ class IosPanel(DevicePanel):
         # so this search must always run as root.
         cmd = f"grep -alsF {shlex.quote(self.package)} {plists} 2>/dev/null"
         rc, out = await self.run(cmd, timeout=120, root=True)
-        found = [m.group(1) for ln in out.splitlines()
-                 if "Permission denied" not in ln and "No such file" not in ln
-                 and (m := re.search(r"(/[^\s:]+\.plist)\b", ln.strip()))
-                 and "*" not in m.group(1)]
+        found = self._extract_plists(out)
         # grep is the one thing here that has to be on the phone, and a
         # jailbreak that left it out cannot be told from an app that is not
         # installed unless this is said. Once, and in our own words: what the
@@ -5280,15 +5239,7 @@ class IosPanel(DevicePanel):
                           " directory cannot be searched for", quiet=True)
         elif not found and rc != 0 and out.strip():
             self.write(f"[yellow]{escape(out.strip()[:120])}")
-        if len(found) > 1:
-            for p in found:
-                _, out_p = await self.run(
-                    f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
-                )
-                if f'"{self.package}"' in out_p or f'=> {self.package}' in out_p:
-                    return p.rsplit("/", 1)[0]
-            return ""
-        return found[0].rsplit("/", 1)[0] if found else ""
+        return await self._first_matching_plist_dir(found)
 
     async def bundle_dir(self) -> str:
         """The .app the selected package was installed as, or "" if not found.
@@ -5348,12 +5299,8 @@ class IosPanel(DevicePanel):
             f"-exec grep {grep_flags} {{}} + 2>/dev/null"
         )
         _, out = await self.run(find_cmd, timeout=120, root=True)
-        found_plists = [m.group(1) for ln in out.splitlines()
-                        if "Permission denied" not in ln and "No such file" not in ln
-                        and (m := re.search(r"(/[^\s:]+\.plist)\b", ln.strip()))
-                        and "*" not in m.group(1)]
-        if found_plists:
-            container = found_plists[0].rsplit("/", 1)[0]
+        found_plists = self._extract_plists(out)
+        if container := await self._first_matching_plist_dir(found_plists):
             self.data_containers[self.package] = container
             return container
         return ""
@@ -5378,27 +5325,21 @@ class IosPanel(DevicePanel):
             f"-exec grep {grep_flags} {{}} + 2>/dev/null"
         )
         _, out = await self.run(find_cmd, timeout=30, root=True)
-        found_plists = [m.group(1) for ln in out.splitlines()
-                        if "Permission denied" not in ln and "No such file" not in ln
-                        and (m := re.search(r"(/[^\s:]+\.plist)\b", ln.strip()))
-                        and "*" not in m.group(1)]
+        found_plists = self._extract_plists(out)
         paths: list[str] = []
         for p in found_plists:
-            container = p.rsplit("/", 1)[0]
-            if len(found_plists) > 1:
-                _, out_p = await self.run(
-                    f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
-                )
-                if "MCMMetadataIdentifier" in out_p and not (
-                    f'"{self.package}"' in out_p
-                    or f'=> {self.package}' in out_p
-                    or f'group.{self.package}"' in out_p
-                    or f'group.{self.package}.' in out_p
-                    or f'group.{self.package}\n' in out_p
-                ):
-                    continue
-            if container not in paths:
-                paths.append(container)
+            _, out_p = await self.run(
+                f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
+            )
+            if "MCMMetadataIdentifier" in out_p and not (
+                f'"{self.package}"' in out_p
+                or f'=> {self.package}' in out_p
+                or f'group.{self.package}"' in out_p
+                or f'group.{self.package}.' in out_p
+                or f'group.{self.package}\n' in out_p
+            ):
+                continue
+            paths.append(p.rsplit("/", 1)[0])
         return paths
 
     async def all_data_dirs(self) -> list[str]:
@@ -5423,13 +5364,13 @@ class IosPanel(DevicePanel):
             f"-exec grep {grep_flags} {{}} + 2>/dev/null"
         )
         _, out = await self.run(find_cmd, timeout=30, root=True)
-        found_plists = [m.group(1) for ln in out.splitlines()
-                        if "Permission denied" not in ln and "No such file" not in ln
-                        and (m := re.search(r"(/[^\s:]+\.plist)\b", ln.strip()))
-                        and "*" not in m.group(1)]
+        found_plists = self._extract_plists(out)
         for p in found_plists:
             container = p.rsplit("/", 1)[0]
-            if len(found_plists) > 1:
+            if all(
+                container.removeprefix("/private") != d.removeprefix("/private")
+                for d in found_dirs
+            ):
                 _, out_p = await self.run(
                     f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
                 )
@@ -5440,7 +5381,6 @@ class IosPanel(DevicePanel):
                     or f'=> {self.package}.' in out_p
                 ):
                     continue
-            if container not in found_dirs:
                 found_dirs.append(container)
         return found_dirs
 
@@ -5461,9 +5401,11 @@ class IosPanel(DevicePanel):
             "objection", "client", "service", "manager", "agent", "helper",
             "plugin", "extension", "share", "group", "data", "bundle",
             "application", "test", "main", "debug", "ios", "app",
+            "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "me", "dev",
+            "google", "meta", "facebook", "microsoft",
         }
 
-        suffix_pat = r"[-._]?(?:app|application|client|ios)$"
+        suffix_pat = r"[-_]?(?:app|application|client|ios)$"
         candidates: list[str] = [self.package]
         if self.proc_name:
             candidates.append(self.proc_name)
@@ -6328,7 +6270,7 @@ class MOABile(App):
     @work(group="action")
     async def action_frida_purge(self) -> None:
         """Take frida-server off the device entirely, binary and socket."""
-        if panel := self.target():
+        if panel := self.active:
             await panel.purge_frida()
         elif CLIENTS_CACHE.exists() and any(CLIENTS_CACHE.iterdir()):
             choice = await self.push_screen_wait(ConfirmScreen(
@@ -6338,7 +6280,10 @@ class MOABile(App):
             ))
             if choice:
                 cleaned = purge_all_client_venvs()
+                DevicePanel.prune_cache("")
                 self.notify(f"removed {cleaned} local client environment(s)")
+        else:
+            self.target()
 
     @work(group="action")
     async def action_frida_client(self) -> None:
@@ -6489,9 +6434,8 @@ class MOABile(App):
     def _spawn_mirror(self, panel: DevicePanel) -> bool:
         """Spawn the external screen mirroring process."""
         i = self._panel_index(panel)
-        log_path = Path(tempfile.gettempdir()) / f"moabile-{panel.mirror_tool}-{panel.serial}.log"
         try:
-            log_file = open(log_path, "w+b")  # noqa: SIM115
+            log_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
         except OSError:
             log_file = None
         stderr_dest = log_file if log_file is not None else subprocess.DEVNULL
@@ -6550,7 +6494,7 @@ class MOABile(App):
                 panel._mirror_log = None
             panel.fail(f"{panel.mirror_tool} exited immediately (exit code {code})")
             if err_detail:
-                panel.write(f"[dim]{panel.mirror_tool}: {err_detail}[/]")
+                panel.write(f"[dim]{panel.mirror_tool}: {escape(err_detail)}[/]")
             if panel.mirror_tool == "ioscpy":
                 panel.write(
                     "[dim]Ensure the ioscpy tweak is installed and the device was resprung[/]"
@@ -6831,8 +6775,10 @@ class MOABile(App):
             focused = None
         if isinstance(focused, (Input, TextArea)):
             return
-        if event.key.lower() in ("ctrl+shift+c", "shift+ctrl+c"):
-            if (panel := self.target()):
+        key = event.key.lower()
+        panel = self.active
+        if key in ("ctrl+c", "ctrl+shift+c", "shift+ctrl+c"):
+            if panel:
                 if panel.term.running and panel.term.has_selection:
                     text = panel.term.get_selected_text()
                     if text:
@@ -6856,41 +6802,16 @@ class MOABile(App):
                 self.notify(f"copied selection ({len(sel)} chars)")
                 event.stop()
                 event.prevent_default()
-            elif (panel := self.target()):
+            elif key != "ctrl+c" and panel:
                 log_txt = "\n".join(panel.log_history)
                 if log_txt:
                     self.copy_to_clipboard(log_txt)
                     self.notify(f"copied panel log ({len(log_txt)} chars)")
                     event.stop()
                     event.prevent_default()
-        elif event.key.lower() == "ctrl+c":
-            if (panel := self.target()):
-                if panel.term.running and panel.term.has_selection:
-                    text = panel.term.get_selected_text()
-                    if text:
-                        self.copy_to_clipboard(text)
-                        self.notify(f"copied selection ({len(text)} chars)")
-                        event.stop()
-                        event.prevent_default()
-                        return
-                with contextlib.suppress(NoMatches):
-                    log_pane = panel.query_one(LogPane)
-                    if log_pane.has_selection:
-                        text = log_pane.get_selected_text()
-                        if text:
-                            self.copy_to_clipboard(text)
-                            self.notify(f"copied selection ({len(text)} chars)")
-                            event.stop()
-                            event.prevent_default()
-                            return
-            if (sel := self.screen.get_selected_text()):
-                self.copy_to_clipboard(sel)
-                self.notify(f"copied selection ({len(sel)} chars)")
-                event.stop()
-                event.prevent_default()
-        elif event.key.lower() == "escape":
+        elif key == "escape":
             cleared = False
-            if (panel := self.target()):
+            if panel:
                 if panel.term.running and panel.term.has_selection:
                     panel.term.clear_selection()
                     cleared = True
@@ -6913,7 +6834,7 @@ class MOABile(App):
         other key.
         """
         busy = [what for what, on in (
-            ("a tool", any(p.term.running for p in self.panels)),
+            ("a tool", any(p.term.running and p.term.exited is None for p in self.panels)),
             ("a log", any(p.streams for p in self.panels)),
             ("a mirror", any(p.mirror and p.mirror.poll() is None for p in self.panels)),
         ) if on]

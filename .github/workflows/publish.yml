@@ -25,8 +25,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tool
-        run: python3 -m pip install --upgrade build
+      - name: Install build and test tools
+        run: python3 -m pip install --upgrade build ruff mypy textual pyte
+
+      - name: Lint, typecheck, and run test suite
+        run: |
+          ruff check moabile.py test_moabile.py
+          mypy moabile.py test_moabile.py
+          python3 test_moabile.py
 
       - name: Build sdist and wheel
         run: python3 -m build

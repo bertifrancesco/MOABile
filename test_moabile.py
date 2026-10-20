@@ -978,7 +978,7 @@ async def test_edge_cases() -> None:
     assert await dp.frida_blocker() is None
     assert dp.summary() == ""
     assert dp.cpu == "?"
-    assert moabile.VERSION == "1.3.0"
+    assert moabile.VERSION == "1.3.1"
 
     # Log filter edge cases: case-insensitivity, history retention, regex escaping
     dp.log_history.clear()
@@ -1009,6 +1009,8 @@ async def test_edge_cases() -> None:
     tp.scroll_up()
     tp.scroll_down()
     tp.exited = 1
+    tp.on_key(events.Key("shift+pageup", None))
+    assert tp.exited == 1
     tp.on_key(events.Key("enter", "enter"))
     assert tp.exited is None
 
@@ -1257,10 +1259,13 @@ async def test_edge_cases() -> None:
         assert ios.data_containers.get("com.test.data") == "/data/second"
         ios.data_containers.clear()
 
-        # Neither pattern matches, find fallback matches (with pkg_stripped)
+        # Neither pattern matches, find fallback matches (with /private/var duplicate)
         ios.package = "com.test.dataApp"
         ios.dir_holding = lambda pat: _async_str("")  # type: ignore[assignment]
-        ios.run = lambda cmd, **kw: _async_tuple((0, "/var/mobile/Containers/Data/Application/FIND_UUID/.com.apple.mobile_container_manager.metadata.plist\n"))  # type: ignore[assignment]
+        ios.run = lambda cmd, **kw: _async_tuple((0, (
+            "/var/mobile/Containers/Data/Application/FIND_UUID/.com.apple.mobile_container_manager.metadata.plist\n"
+            "/private/var/mobile/Containers/Data/Application/FIND_UUID/.com.apple.mobile_container_manager.metadata.plist\n"
+        )))  # type: ignore[assignment]
         assert await ios.data_dir() == "/var/mobile/Containers/Data/Application/FIND_UUID"
         assert ios.data_containers.get("com.test.dataApp") == "/var/mobile/Containers/Data/Application/FIND_UUID"
         ios.data_containers.clear()
@@ -1403,7 +1408,7 @@ async def test_edge_cases() -> None:
     (moabile.CACHE / "frida_15.2.2_iphoneos-arm.deb").unlink(missing_ok=True)
 
     # Architecture fallback for Android (arm64 -> arm, x86_64 -> x86)
-    android_panel = moabile.AndroidPanel(dp.mob, "serial_and")
+    android_panel = moabile.AndroidPanel("serial_and", dp.mob)
     calls_and_dl: list[str] = []
 
     async def mock_and_dl(url: str, into: Path, quiet: bool = False, **kw: Any) -> bool:
@@ -1435,14 +1440,12 @@ async def test_edge_cases() -> None:
     fake_v.mkdir(parents=True, exist_ok=True)
     assert moabile.client_frida_bin("99.99.99") == fake_v / "bin" / "frida"
     assert moabile.client_objection_bin("99.99.99") == fake_v / "bin" / "objection"
-    assert moabile.purge_client_venv("99.99.99") is True
-    assert moabile.purge_client_venv("99.99.99") is False
 
     fake_v1 = moabile.client_venv_dir("1.1.1")
     fake_v2 = moabile.client_venv_dir("2.2.2")
     fake_v1.mkdir(parents=True, exist_ok=True)
     fake_v2.mkdir(parents=True, exist_ok=True)
-    assert moabile.purge_all_client_venvs() >= 2
+    assert moabile.purge_all_client_venvs() >= 3
 
     # ensure_client_venv branches
     v_exist = moabile.client_venv_dir("10.0.0")
@@ -1644,7 +1647,7 @@ async def test_edge_cases() -> None:
     dp.mob.push_screen_wait = lambda s: _async_bool(True)
     await dp.purge_frida()
     assert fake_v.exists()
-    assert moabile.purge_client_venv("77.77.77") is True
+    assert moabile.purge_all_client_venvs() >= 1
     assert not fake_v.exists()
 
     dp.mob.push_screen_wait = lambda s: _async_bool(False)
@@ -1824,15 +1827,21 @@ async def test_edge_cases() -> None:
     assert await ios.all_data_dirs() == []
     ios.package = "com.test.app"
     ios.data_dir = lambda: _async_str("/var/mobile/Containers/Data/Application/P1")
-    ios.run = lambda cmd, **kw: _async_tuple((0, "Permission denied\n/var/mobile/Containers/Data/Application/P2/metadata.plist\n*invalid.plist\n"))
+    ios.run = lambda cmd, **kw: _async_tuple((0, (
+        "Permission denied\n"
+        "/var/mobile/Containers/Data/Application/P1/metadata.plist\n"
+        "/var/mobile/Containers/Data/Application/P2/metadata.plist\n"
+        "*invalid.plist\n"
+    )))
     assert await ios.all_data_dirs() == [
         "/var/mobile/Containers/Data/Application/P1",
         "/var/mobile/Containers/Data/Application/P2",
     ]
 
-    # all_data_dirs disambiguation with plutil -p when multiple containers match
+    # all_data_dirs disambiguation with plutil -p and /private/var deduplication
     multi_data = (
         "/var/mobile/Containers/Data/Application/D1/.com.apple.mobile_container_manager.metadata.plist\n"
+        "/private/var/mobile/Containers/Data/Application/D1/.com.apple.mobile_container_manager.metadata.plist\n"
         "/var/mobile/Containers/Data/Application/D2/.com.apple.mobile_container_manager.metadata.plist\n"
     )
     def fake_data_multi(cmd, **kw):
@@ -2048,15 +2057,18 @@ async def test_edge_cases() -> None:
 
     # MOABile action_frida_purge standalone branches
     app_cli.target = lambda: None
-    fake_v_purge = moabile.client_venv_dir("44.44.44")
-    fake_v_purge.mkdir(parents=True, exist_ok=True)
-    app_cli.push_screen_wait = lambda s: _async_bool(False)
-    await moabile.MOABile.action_frida_purge.__wrapped__(app_cli)
-    assert fake_v_purge.exists()
+    with patch.object(moabile.MOABile, "active", None):
+        fake_v_purge = moabile.client_venv_dir("44.44.44")
+        fake_v_purge.mkdir(parents=True, exist_ok=True)
+        app_cli.push_screen_wait = lambda s: _async_bool(False)
+        await moabile.MOABile.action_frida_purge.__wrapped__(app_cli)
+        assert fake_v_purge.exists()
 
-    app_cli.push_screen_wait = lambda s: _async_bool(True)
-    await moabile.MOABile.action_frida_purge.__wrapped__(app_cli)
-    assert not fake_v_purge.exists()
+        app_cli.push_screen_wait = lambda s: _async_bool(True)
+        await moabile.MOABile.action_frida_purge.__wrapped__(app_cli)
+        assert not fake_v_purge.exists()
+
+        await moabile.MOABile.action_frida_purge.__wrapped__(app_cli)
 
     # MOABile action_leave_terminal
     tp_test = moabile.TerminalPane(dp)
@@ -2200,13 +2212,33 @@ async def test_edge_cases() -> None:
     dp_detach.stats = fake_stats_detach
     await dp_detach.refresh_stats()
 
-    # DevicePanel.ensure_frida empty custom version or existing frida_version
+    # DevicePanel.ensure_frida empty or invalid custom version or existing frida_version
     dp.frida_pid = lambda: _async_none()
     dp.server_bytes = lambda: _async_none()
     dp.mob.push_screen_wait = lambda scr: (
         _async_str("") if isinstance(scr, moabile.AskScreen) else _async_str("c")
     )
     assert await dp.ensure_frida() is False
+
+    dp.mob.push_screen_wait = lambda scr: (
+        _async_str("../bad;ver") if isinstance(scr, moabile.AskScreen) else _async_str("c")
+    )
+    assert await dp.ensure_frida() is False
+
+    # push_as_root with system directory basename
+    dp.staging_dir = "/var/mobile"
+    dp.copy_in = lambda l, r: _async_tuple((0, "ok"))
+    dp.run = lambda c, **kw: _async_tuple((0, "ok"))
+    rc_sys, out_sys = await dp.push_as_root("/tmp/Library", "/var/mobile/Dest")
+    assert rc_sys == 0 and "/var/mobile/Dest/Library" in out_sys
+
+    # TerminalPane.start when exited is not None
+    tp_exited = moabile.TerminalPane(dp)
+    tp_exited.exited = 2
+    tp_exited.call_after_refresh = lambda *a, **kw: None  # type: ignore[assignment]
+    tp_exited.start(["echo", "ok"])
+    assert tp_exited.exited is None and tp_exited.starting is True
+    tp_exited.stop()
 
     dp.server_files = lambda v, a: _async_none()
     assert await dp.ensure_frida(custom_ver="16.1.0") is False
@@ -2435,8 +2467,8 @@ async def test_edge_cases() -> None:
         await app_cli._mirror_worker(dp)
         assert dp.mirror is None
 
-    # _spawn_mirror OSError on open log_path
-    with patch("builtins.open", side_effect=OSError("disk error")), \
+    # _spawn_mirror OSError on TemporaryFile
+    with patch("tempfile.TemporaryFile", side_effect=OSError("disk error")), \
          patch("subprocess.Popen", return_value=MagicMock()):
         assert app_cli._spawn_mirror(dp) is True
 
@@ -3882,6 +3914,9 @@ async def phase_streams(app, pilot) -> None:
     assert lp.render_line(0) is not None
     assert lp.render_line(1) is not None
     assert lp.render_line(2) is not None
+    assert lp.get_selected_text() != ""
+    lp.selection_start = (2, 0)
+    lp.selection_end = (1, 999)
     assert lp.get_selected_text() != ""
 
     lp.selection_start = (0, 0)
