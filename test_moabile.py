@@ -10365,6 +10365,7 @@ async def phase_ios_login(app, pilot) -> None:
         assert await on_screen(pilot, app, moabile.AskScreen), app.screen
         app.screen.query_one("#answer", Input).value = f"{user}@127.0.0.1:{ios.ssh_port}"
         await pilot.press("enter")
+        assert await settle(pilot, lambda: ios.ssh_user == user, tries=200), ios.ssh_user
 
     try:
         # Anything the poll has already said about the old login is not an
