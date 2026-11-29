@@ -46,7 +46,7 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
-    "textual>=6.10",
+    "textual>=6.11",
     "pyte>=0.8.0",
 ]
 

@@ -7,6 +7,7 @@ on:
     branches: [main]
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,7 +30,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install build and test tools
-        run: python3 -m pip install --upgrade build ruff mypy coverage "textual>=6.10" "pyte>=0.8.0"
+        run: python3 -m pip install --upgrade build ruff mypy coverage "textual>=6.11" "pyte>=0.8.0"
 
       - name: Lint, typecheck, and run test suite with coverage
         run: |
@@ -50,14 +51,14 @@ jobs:
           fi
 
       - name: Upload build artifacts
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
           path: dist/
 
   compat-py310:
-    name: Compatibility test (Python 3.10 + Textual 6.10.0)
+    name: Compatibility test (Python 3.10 + Textual 6.11.0)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,14 +74,14 @@ jobs:
           python-version: "3.10"
 
       - name: Install minimum supported runtime deps
-        run: python3 -m pip install --upgrade "textual==6.10.0" "pyte==0.8.0"
+        run: python3 -m pip install --upgrade "textual==6.11.0" "pyte==0.8.0"
 
-      - name: Run test suite on Python 3.10 + Textual 6.10.0
+      - name: Run test suite on Python 3.10 + Textual 6.11.0
         run: python3 test_moabile.py
 
   pypi-publish:
     name: Upload release to PyPI
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: [test-and-build, compat-py310]
     runs-on: ubuntu-latest
     permissions:

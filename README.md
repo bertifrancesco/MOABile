@@ -109,7 +109,7 @@ pip install -r requirements.txt
 python3 moabile.py
 ```
 
-Python 3.10 or newer, with Textual 6.10 or newer and pyte 0.8.0 or newer — the
+Python 3.10 or newer, with Textual 6.11 or newer and pyte 0.8.0 or newer — the
 floor `requirements.txt` names, and the oldest releases the suite passes on.
 Linux and macOS: it needs a real pty, so it does not run on Windows outside WSL.
 

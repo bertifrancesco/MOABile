@@ -1,4 +1,4 @@
-# 6.10 and not 6.2: events.TextSelected arrived in 6.10 (and Footer(compact=True)
-# arrived in 6.2). The suite passes on 6.10 and on the current release.
-textual>=6.10
+# 6.11 and not 6.2: events.TextSelected arrived in 6.11 (and Footer(compact=True)
+# arrived in 6.2). The suite passes on 6.11 and on the current release.
+textual>=6.11
 pyte>=0.8.0

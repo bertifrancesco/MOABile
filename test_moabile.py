@@ -4671,12 +4671,12 @@ async def test_audit_round2_regressions() -> None:
     finally:
         active_app.reset(tok_r2)
 
-    # 10. publish.yml workflow pinned SHAs, isolated venv python -I, and Python 3.10 + Textual 6.10.0 leg
+    # 10. publish.yml workflow pinned SHAs, isolated venv python -I, and Python 3.10 + Textual 6.11.0 leg
     wf = (STARTED_IN / ".github/workflows/publish.yml").read_text()
     assert not re.search(r"uses:\s+\S+@(?:v\d+|release/v\d+)\s*$", wf, re.MULTILINE), wf
     assert "python3 -m venv /tmp/moabile-smoke" in wf
     assert "/tmp/moabile-smoke/bin/python -I -c" in wf
-    assert "textual==6.10.0" in wf and 'pyte==0.8.0' in wf
+    assert "textual==6.11.0" in wf and 'pyte==0.8.0' in wf
 
     print("PASS round-2 audit regressions")
 
@@ -5256,12 +5256,12 @@ async def test_audit_round4_regressions() -> None:
     mini4 = _MiniApp()
     tok4 = active_app.set(cast(moabile.MOABile, mini4))
     try:
-        # 1. Textual >= 6.10 floor matches @on(events.TextSelected) usage across packaging/docs/CI
-        assert '"textual>=6.10"' in (STARTED_IN / "pyproject.toml").read_text()
-        assert "textual>=6.10" in (STARTED_IN / "requirements.txt").read_text()
-        assert "Textual 6.10 or newer" in (STARTED_IN / "README.md").read_text()
+        # 1. Textual >= 6.11 floor matches @on(events.TextSelected) usage across packaging/docs/CI
+        assert '"textual>=6.11"' in (STARTED_IN / "pyproject.toml").read_text()
+        assert "textual>=6.11" in (STARTED_IN / "requirements.txt").read_text()
+        assert "Textual 6.11 or newer" in (STARTED_IN / "README.md").read_text()
         wf4 = (STARTED_IN / ".github/workflows/publish.yml").read_text()
-        assert '"textual>=6.10"' in wf4 and '"textual==6.10.0"' in wf4
+        assert '"textual>=6.11"' in wf4 and '"textual==6.11.0"' in wf4
 
         # 2. _extract_tar_safe preserves pre-existing host file if tar truncates mid-file
         t4_trunc = TMP / "r4_trunc_tar"
