@@ -1,3 +1,6 @@
+[run]
+source = moabile
+
 [report]
 exclude_also =
     pragma: no cover

@@ -16,9 +16,11 @@ tool of the moment, and each panel keeps its own package and frida arguments —
 so two devices can be worked in parallel without crossing over. Nothing is
 written to disk between runs: what was selected, where the browser was and
 which account reaches the phone are a record of the work, and this is a tool
-for leaving none of that behind. Files move both ways through a browser
-showing host and device side by side, and frida arguments are pointed at a
-local script or a codeshare project by picking them off a list.
+for leaving none of that behind (apart from optional Frida/Objection argument
+presets explicitly saved to `$XDG_CONFIG_HOME/moabile/presets.json`). Files move
+both ways through a browser showing host and device side by side, and frida
+arguments are pointed at a local script or a codeshare project by picking them
+off a list.
 
     python3 moabile.py
 """
@@ -26,28 +28,42 @@ local script or a codeshare project by picking them off a list.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import csv
 import fcntl
+import hashlib
+import inspect
 import io
-import itertools
+import ipaddress
+import json
+import lzma
 import os
+import plistlib
 import pty
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import termios
-from collections.abc import Callable
+import threading
+import time
+import weakref
+import zipfile
+import zlib
+from collections import deque
+from collections.abc import Callable, Iterable
 from html import unescape
 from pathlib import Path
-from typing import Any, ClassVar, NamedTuple
+from typing import IO, Any, ClassVar, NamedTuple
 from urllib.parse import quote
 
 import pyte
@@ -63,7 +79,7 @@ from textual.css.query import NoMatches
 from textual.geometry import Size
 from textual.message import Message
 from textual.notifications import SeverityLevel
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
 from textual.theme import Theme
 from textual.timer import Timer
@@ -77,10 +93,9 @@ from textual.widgets import (
     ListView,
     RichLog,
     Static,
-    TextArea,
 )
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 # What --help says. There are no options to document: everything this does is
 # chosen inside, with the keys. Printed rather than built with argparse, which
 # would be a dependency's worth of machinery for a program that takes nothing.
@@ -89,7 +104,7 @@ USAGE = f"""moabile {VERSION} — mother of all mobile
 A multi-device terminal UI for mobile app testing: android over adb, jailbroken
 ios over usbmux and ssh, both at once, each attached device in its own panel.
 
-    python3 moabile.py
+    moabile  (or python3 moabile.py)
 
 No arguments and no options. What it does is chosen inside: the key bar at the
 bottom of the screen holds the commands, and h opens the panel listing all of
@@ -195,6 +210,8 @@ SSH_PASSWORD_OPTS = ("-o", "PubkeyAuthentication=no",
 # reboot, so it is kept where a cache belongs and survives.
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "moabile"
 CLIENTS_CACHE = CACHE / "clients"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "moabile"
+PRESETS = CONFIG / "presets.json"
 CODESHARE = "https://codeshare.frida.re"
 # Where every frida-server build comes from, whichever family asks for one.
 FRIDA_RELEASES = "https://github.com/frida/frida/releases/download"
@@ -209,6 +226,7 @@ CODESHARE_PAGE = 12
 # scrolls: the rest is what the filter is for, and the head above the list
 # says how many there are in all.
 PACKAGE_ROWS = 200
+FILE_ROWS = 500
 # Both themes are this app's own, so the two look like one family and neither
 # is at the mercy of what a Textual release does to its built-ins.
 #
@@ -365,14 +383,22 @@ DEPS = [
 FAMILIES = ("android", "ios")
 
 
-def safe_killpg(pid: Any, sig: int) -> None:
+def safe_killpg(pid: Any, sig: int, *, own_group: bool = False) -> None:
     """Send a signal to the process group of pid, guarding against invalid PIDs
     and never signaling our own process group.
     """
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        if own_group and pid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(pid, sig)
+        return
+    except OSError:
         return
     with contextlib.suppress(ProcessLookupError, OSError):
-        pgid = os.getpgid(pid)
         if pgid <= 1 or pgid == os.getpgrp() or pgid == os.getpid():
             os.kill(pid, sig)
             return
@@ -410,13 +436,25 @@ async def sh(*cmd: str, timeout: float = 15, feed: bytes = b"") -> tuple[int, st
         out, _ = await asyncio.wait_for(proc.communicate(feed or None), timeout)
     except (asyncio.TimeoutError, TimeoutError):
         # The whole group: `sh -c "curl | xz -d"` leaves curl running otherwise.
-        safe_killpg(getattr(proc, "pid", None), signal.SIGKILL)
+        safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
         await proc.wait()
         return 124, f"{' '.join(cmd)}: timed out after {timeout:g}s"
+    except BaseException:
+        safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
+        with contextlib.suppress(ProcessLookupError, OSError):
+            await proc.wait()
+        raise
     return proc.returncode or 0, out.decode(errors="replace")
 
 
 _HELP: dict[tuple[str, str], bool] = {}
+_CLIENT_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_DOWNLOAD_LOCKS: weakref.WeakValueDictionary[Path, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_ACTIVE_FRIDA_VERSIONS: dict[str, int] = {}
 
 
 async def help_has(tool: str, needle: str) -> bool:
@@ -428,7 +466,9 @@ async def help_has(tool: str, needle: str) -> bool:
     """
     key = (tool, needle)
     if key not in _HELP:
-        _, out = await sh(tool, "--help", timeout=5)
+        rc, out = await sh(tool, "--help", timeout=5)
+        if rc in (124, 127):
+            return False
         _HELP[key] = needle in out
     return _HELP[key]
 
@@ -445,11 +485,51 @@ def client_objection_bin(ver: str) -> Path:
     return client_venv_dir(ver) / "bin" / "objection"
 
 
-def purge_all_client_venvs() -> int:
-    dirs = [d for d in CLIENTS_CACHE.iterdir() if d.is_dir()] if CLIENTS_CACHE.exists() else []
+def client_venv_ready(ver: str) -> bool:
+    return (client_venv_dir(ver) / ".ready").is_file() and client_frida_bin(ver).exists()
+
+
+async def purge_all_client_venvs(
+    skip_versions: Iterable[str] | Callable[[], Iterable[str]] = (),
+) -> int:
+    if not CLIENTS_CACHE.is_dir():
+        return 0
+    try:
+        dirs = [
+            d for d in CLIENTS_CACHE.iterdir()
+            if d.is_dir() and not d.is_symlink() and d.name.startswith("frida-")
+        ]
+    except OSError:
+        return 0
+    static_skip: set[str] | None = (
+        None if callable(skip_versions) else {v for v in skip_versions if v}
+    )
+
+    def _is_skipped(v: str) -> bool:
+        return v in (skip_versions() if callable(skip_versions) else (static_skip or ()))
+
+    removed = 0
     for d in dirs:
-        shutil.rmtree(d, ignore_errors=True)
-    return len(dirs)
+        ver = d.name.removeprefix("frida-")
+        if _is_skipped(ver):
+            continue
+        if (existing := _CLIENT_LOCKS.get(ver)) is not None and existing.locked():
+            continue
+        lock = _CLIENT_LOCKS.setdefault(ver, asyncio.Lock())
+        async with lock:
+            if _ACTIVE_FRIDA_VERSIONS.get(ver, 0) > 0 or _is_skipped(ver):
+                continue
+            if d.exists():
+                await asyncio.to_thread(shutil.rmtree, d, ignore_errors=True)
+                if not d.exists():
+                    removed += 1
+    return removed
+
+
+def _pip_install_cmd(vdir: Path) -> list[str]:
+    if shutil.which("uv") is not None:
+        return ["uv", "pip", "install", "--python", str(vdir / "bin" / "python")]
+    return [str(vdir / "bin" / "pip"), "install"]
 
 
 async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = None) -> Path | None:
@@ -457,13 +537,49 @@ async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = No
 
     Uses uv if available on PATH, otherwise falls back to standard python3 -m venv.
     """
+    lock = _CLIENT_LOCKS.setdefault(ver, asyncio.Lock())
+    async with lock:
+        return await _ensure_client_venv_locked(ver, log_fn)
+
+
+async def ensure_client_objection(
+    ver: str, log_fn: Callable[[str], None] | None = None,
+) -> Path | None:
+    """Install objection into an existing frida client virtualenv if missing."""
+    lock = _CLIENT_LOCKS.setdefault(ver, asyncio.Lock())
+    async with lock:
+        obj_bin = client_objection_bin(ver)
+        if client_venv_ready(ver) and obj_bin.exists():
+            return obj_bin
+        vdir = client_venv_dir(ver)
+        frida_bin = client_frida_bin(ver)
+        if not client_venv_ready(ver):
+            return None
+        pip_base = _pip_install_cmd(vdir)
+        rc, out = await sh(str(frida_bin), "--version", timeout=10)
+        pin = m.group() if rc == 0 and (m := re.search(r"\d+(?:\.\d+)+", out)) else ver
+        rc, out = await sh(*pip_base, f"frida=={pin}", "frida-tools", "objection", timeout=300)
+        if rc != 0 or not obj_bin.exists():
+            if log_fn:
+                log_fn(
+                    f"[red]failed to install objection for frida {escape(ver)}: "
+                    f"{escape(out.strip())}[/]"
+                )
+            return None
+        return obj_bin
+
+
+async def _ensure_client_venv_locked(
+    ver: str, log_fn: Callable[[str], None] | None = None,
+) -> Path | None:
     vdir = client_venv_dir(ver)
     frida_bin = client_frida_bin(ver)
-    if frida_bin.exists():
+    if client_venv_ready(ver):
         return frida_bin
 
+    safe_ver = escape(ver)
     if log_fn:
-        log_fn(f"client  [cyan]setting up client environment for frida {ver}...[/]")
+        log_fn(f"client  [cyan]setting up client environment for frida {safe_ver}...[/]")
     try:
         vdir.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -471,59 +587,81 @@ async def ensure_client_venv(ver: str, log_fn: Callable[[str], None] | None = No
             log_fn(f"[red]cannot create cache dir {escape(str(vdir.parent))}: {escape(str(exc))}")
         return None
 
-    has_uv = shutil.which("uv") is not None
-    if has_uv:
-        rc, out = await sh("uv", "venv", str(vdir), timeout=60)
-        pip_base = ["uv", "pip", "install", "--python", str(vdir / "bin" / "python")]
-    else:
-        rc, out = await sh(sys.executable, "-m", "venv", str(vdir), timeout=60)
-        pip_base = [str(vdir / "bin" / "pip"), "install"]
+    try:
+        with contextlib.suppress(OSError):
+            (vdir / ".ready").unlink(missing_ok=True)
+        has_uv = shutil.which("uv") is not None
+        if has_uv:
+            rc, out = await sh("uv", "venv", "--clear", str(vdir), timeout=60)
+        else:
+            rc, out = await sh(sys.executable, "-m", "venv", "--clear", str(vdir), timeout=60)
+        pip_base = _pip_install_cmd(vdir)
 
-    if rc != 0:
+        if rc != 0:
+            if log_fn:
+                prefix = "uv venv" if has_uv else "venv creation"
+                log_fn(f"[red]{prefix} failed: {escape(out.strip())}")
+            await asyncio.to_thread(shutil.rmtree, vdir, ignore_errors=True)
+            return None
+
+        async def run_pip(pkgs: list[str]) -> tuple[int, str]:
+            return await sh(*pip_base, *pkgs, timeout=300)
+
+        parts = ver.split(".")
+        major = parts[0]
+        minor = parts[1] if len(parts) > 1 else "0"
+
+        candidates: list[list[str]] = [
+            [f"frida=={ver}", "frida-tools", "objection"],
+            [f"frida=={ver}", "frida-tools"],
+        ]
+        if major.isascii() and major.isdigit() and minor.isascii() and minor.isdigit():
+            candidates.append([f"frida>={ver},<{major}.{int(minor)+1}.0", "frida-tools"])
+            candidates.append([f"frida>={ver},<{int(major)+1}.0.0", "frida-tools"])
+
+        last_err = ""
+        installed = False
+        failed: dict[tuple[str, ...], str] = {}
+        for pkgs in candidates:
+            rc, out = await run_pip(pkgs)
+            if rc == 0:
+                installed = True
+                if "objection" not in pkgs:
+                    obj_pkgs = [*pkgs, "objection"]
+                    if (prior := failed.get(tuple(obj_pkgs))) is not None:
+                        if log_fn:
+                            log_fn(f"[yellow]objection install skipped: {escape(prior)}[/]")
+                    else:
+                        obj_rc, obj_out = await run_pip(obj_pkgs)
+                        if obj_rc != 0 and log_fn:
+                            msg = escape(obj_out.strip())
+                            log_fn(f"[yellow]objection install skipped: {msg}[/]")
+                break
+            last_err = out.strip()
+            failed[tuple(pkgs)] = last_err
+
+        if not installed or not frida_bin.exists():
+            if log_fn:
+                log_fn(f"[red]failed to install frida {safe_ver} client: {escape(last_err)}")
+            await asyncio.to_thread(shutil.rmtree, vdir, ignore_errors=True)
+            return None
+
+        try:
+            (vdir / ".ready").write_text(f"{ver}\n")
+        except OSError as exc:
+            if log_fn:
+                log_fn(
+                    f"[red]failed to finalize frida {safe_ver} client:"
+                    f" {escape(exc.strerror or str(exc))}"
+                )
+            await asyncio.to_thread(shutil.rmtree, vdir, ignore_errors=True)
+            return None
         if log_fn:
-            prefix = "uv venv" if has_uv else "venv creation"
-            log_fn(f"[red]{prefix} failed: {escape(out.strip())}")
-        return None
-
-    async def run_pip(pkgs: list[str]) -> tuple[int, str]:
-        return await sh(*pip_base, *pkgs, timeout=300)
-
-    # Build progressive candidates generically without hardcoding any version:
-    # 1. Exact version with frida-tools and objection
-    # 2. Exact version with frida-tools only (in case objection has conflicts)
-    # 3. Compatible patch release in same minor series (e.g. if frida-tools requires >=17.0.1)
-    # 4. Compatible release in same major series
-    parts = ver.split(".")
-    major = parts[0]
-    minor = parts[1] if len(parts) > 1 else "0"
-
-    candidates: list[list[str]] = [
-        [f"frida=={ver}", "frida-tools", "objection"],
-        [f"frida=={ver}", "frida-tools"],
-    ]
-    if major.isdigit() and minor.isdigit():
-        candidates.append([f"frida>={ver},<{major}.{int(minor)+1}.0", "frida-tools"])
-        candidates.append([f"frida>={ver},<{int(major)+1}.0.0", "frida-tools"])
-
-    last_err = ""
-    installed = False
-    for pkgs in candidates:
-        rc, out = await run_pip(pkgs)
-        if rc == 0:
-            installed = True
-            if "objection" not in pkgs:
-                await run_pip([pkgs[0], "objection"])
-            break
-        last_err = out.strip()
-
-    if not installed or not frida_bin.exists():
-        if log_fn:
-            log_fn(f"[red]failed to install frida {ver} client: {escape(last_err)}")
-        return None
-
-    if log_fn:
-        log_fn(f"client  [green]frida {ver} client ready in {vdir.name}[/]")
-    return frida_bin
+            log_fn(f"client  [green]frida {safe_ver} client ready in {escape(vdir.name)}[/]")
+        return frida_bin
+    except BaseException:
+        shutil.rmtree(vdir, ignore_errors=True)
+        raise
 
 
 def port_free(port: int) -> bool:
@@ -585,7 +723,10 @@ def ios_memory(lines: list[str]) -> str:
     number is read, not assumed.
     """
     text = "\n".join(lines)
-    total = next((int(tok) for tok in text.split() if tok.isdigit() and len(tok) > 8), 0)
+    total = next(
+        (int(tok) for tok in text.split() if tok.isascii() and tok.isdigit() and len(tok) > 8),
+        0,
+    )
     page = int(m.group(1)) if (m := re.search(r"page size of (\d+)", text)) else 4096
     free = sum(int(m) for m in re.findall(r"^Pages (?:free|inactive|speculative):\s+(\d+)",
                                           text, re.MULTILINE))
@@ -646,6 +787,25 @@ def is_package(ident: str) -> bool:
         and "." in ident and ".." not in ident
 
 
+def _valid_serial(serial: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9._:@-]+", serial)) and not serial.startswith("-")
+
+
+def _parse_ssh_host(host: str) -> str | None:
+    """Validate an SSH host/IP, unwrapping bracketed IPv6 literals for ssh."""
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            addr = ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return None
+        if addr.scope_id is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", addr.scope_id):
+            return None
+        return str(addr)
+    if re.fullmatch(r"[A-Za-z0-9._-]+", host) and not host.startswith("-"):
+        return host
+    return None
+
+
 def pid_of(lines: list[str], exe: str, bundle: str = "") -> str | None:
     """The pid running `exe` (inside `bundle` if known), out of `ps -o pid,comm` lines.
 
@@ -688,25 +848,266 @@ def unpack_deb(deb: Path, into: Path) -> list[str]:
         name = blob[at:at + 16].decode(errors="replace").strip().rstrip("/")
         size = int(blob[at + 48:at + 58].decode(errors="replace").strip() or 0)
         at += 60
+        if size < 0 or at + size > len(blob):
+            raise ValueError(f"{deb.name}: invalid ar member size")
         if not name.startswith("data.tar"):
             at += size + size % 2
             continue
         written = []
-        with tarfile.open(fileobj=io.BytesIO(blob[at:at + size])) as tar:
-            for member in tar.getmembers():
-                parts = [p for p in member.name.split("/") if p not in ("", ".")]
-                if not member.isfile() or ".." in parts:
-                    continue
-                out = into.joinpath(*parts)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                if source is None:
-                    continue
-                with out.open("wb") as sink:
-                    shutil.copyfileobj(source, sink)
-                written.append("/" + "/".join(parts))
+        into.mkdir(parents=True, exist_ok=True)
+        root = into.resolve()
+        try:
+            with tarfile.open(fileobj=io.BytesIO(blob[at:at + size])) as tar:
+                for member in tar.getmembers():
+                    parts = [p for p in member.name.split("/") if p not in ("", ".")]
+                    if not parts or not member.isfile() or ".." in parts:
+                        continue
+                    out = into.joinpath(*parts)
+                    if not out.parent.resolve().is_relative_to(root):
+                        continue
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    if out.is_symlink():
+                        continue
+                    source = tar.extractfile(member)
+                    if source is None:
+                        continue
+                    with source, out.open("wb") as sink:
+                        shutil.copyfileobj(source, sink)
+                    written.append("/" + "/".join(parts))
+        except (EOFError, lzma.LZMAError, zlib.error) as exc:
+            raise ValueError(f"{deb.name}: corrupt data archive: {exc}") from exc
         return written
     raise ValueError(f"{deb.name}: no data archive inside")
+
+
+def _safe_sym_target(path: Path, root: Path) -> bool:
+    """True when symlink path resolves inside root without symlink loops."""
+    try:
+        if not path.resolve().is_relative_to(root):
+            return False
+        try:
+            path.resolve(strict=True)
+        except FileNotFoundError:
+            pass
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
+def _extract_tar_safe(tar: tarfile.TarFile, dest: Path) -> None:
+    """Safely extract tar stream into dest, keeping intra-root relative symlinks."""
+    dest.mkdir(parents=True, exist_ok=True)
+    root = dest.resolve()
+    symlinks: list[Path] = []
+    extracted_files: set[Path] = set()
+    bad_sym: str | None = None
+    try:
+        for member in tar:
+            raw_parts = member.name.split("/")
+            if member.name.startswith("/") or ".." in raw_parts:
+                raise ValueError(f"unsafe tar path: {member.name}")
+            parts = [p for p in raw_parts if p not in ("", ".")]
+            if not parts:
+                continue
+            out = dest.joinpath(*parts)
+            if not out.parent.resolve().is_relative_to(root) or any(
+                dest.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts))
+            ):
+                raise ValueError(f"unsafe tar target: {member.name}")
+            if member.isdir():
+                if out.exists() and not out.is_dir() and not out.is_symlink():
+                    raise ValueError(f"cannot overwrite file with directory: {member.name}")
+                if not out.is_symlink():
+                    out.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                if out.is_dir() and not out.is_symlink():
+                    raise ValueError(f"cannot overwrite directory with file: {member.name}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if src := tar.extractfile(member):
+                    tmp_path: Path | None = None
+                    try:
+                        fd, tmp_name = tempfile.mkstemp(
+                            prefix=".moabile-tar-", suffix=".part", dir=out.parent,
+                        )
+                        tmp_path = Path(tmp_name)
+                        with src, os.fdopen(fd, "wb") as sink:
+                            shutil.copyfileobj(src, sink)
+                        with contextlib.suppress(OSError):
+                            os.chmod(tmp_path, member.mode & 0o777)
+                        os.replace(tmp_path, out)
+                        tmp_path = None
+                        extracted_files.add(out)
+                    finally:
+                        if tmp_path is not None:
+                            with contextlib.suppress(OSError):
+                                tmp_path.unlink(missing_ok=True)
+            elif member.islnk():
+                link_raw = member.linkname
+                link_raw_parts = link_raw.split("/")
+                link_parts = [p for p in link_raw_parts if p not in ("", ".")]
+                if (
+                    not link_raw
+                    or link_raw.startswith("/")
+                    or ".." in link_raw_parts
+                    or not link_parts
+                ):
+                    raise ValueError(f"unsafe tar hardlink: {member.name}")
+                target_path = dest.joinpath(*link_parts)
+                if (
+                    any(
+                        dest.joinpath(*link_parts[:i]).is_symlink()
+                        for i in range(1, len(link_parts) + 1)
+                    )
+                    or not target_path.resolve().is_relative_to(root)
+                    or not target_path.is_file()
+                    or target_path not in extracted_files
+                ):
+                    raise ValueError(f"unsafe tar hardlink: {member.name}")
+                if out == target_path:
+                    continue
+                if out.is_dir() and not out.is_symlink():
+                    raise ValueError(f"cannot overwrite directory with link: {member.name}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if out.is_symlink() or out.is_file():
+                    out.unlink()
+                try:
+                    os.link(target_path, out)
+                except OSError:
+                    shutil.copy2(target_path, out)
+                extracted_files.add(out)
+            elif member.issym():
+                target = member.linkname
+                if not target or target.startswith("/") or not _safe_sym_target(
+                    out.parent.resolve() / target, root,
+                ):
+                    continue
+                if out.is_dir() and not out.is_symlink():
+                    raise ValueError(f"cannot overwrite directory with symlink: {member.name}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if out.is_symlink() or out.is_file():
+                    out.unlink()
+                    extracted_files.discard(out)
+                os.symlink(target, out)
+                symlinks.append(out)
+    finally:
+        for sym in symlinks:
+            if sym.is_symlink() and not _safe_sym_target(sym, root):
+                sym.unlink(missing_ok=True)
+                bad_sym = bad_sym or sym.name
+    if bad_sym is not None:
+        raise ValueError(f"unsafe tar symlink: {bad_sym}")
+
+
+def _pull_tar_stream(
+    argv: list[str],
+    feed: bytes,
+    dest: Path,
+    timeout: float,
+    holder: list[subprocess.Popen[bytes]],
+) -> tuple[int, str]:
+    """Run ssh tar stream into _extract_tar_safe, checking both tar and ssh exit status."""
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return 1, f"{argv[0]}: {exc.strerror or exc}"
+    holder.append(proc)
+    state_lock = threading.Lock()
+    done = False
+    timed_out = False
+
+    def kill_on_timeout() -> None:
+        nonlocal timed_out
+        with state_lock:
+            if done or proc.poll() is not None:
+                return
+            timed_out = True
+            safe_killpg(proc.pid, signal.SIGKILL, own_group=True)
+
+    timer = threading.Timer(timeout, kill_on_timeout)
+    timer.start()
+    err_buf = bytearray()
+    err_lock = threading.Lock()
+
+    def drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            while chunk := proc.stderr.read(4096):
+                with err_lock:
+                    if (room := 65536 - len(err_buf)) > 0:
+                        err_buf.extend(chunk[:room])
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+
+    err_thread = threading.Thread(target=drain_stderr, daemon=True)
+    err_thread.start()
+    if feed and proc.stdin is not None:
+        with contextlib.suppress(BrokenPipeError, OSError):
+            proc.stdin.write(feed)
+            proc.stdin.flush()
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    extract_err = ""
+    assert proc.stdout is not None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|*") as tar:
+            _extract_tar_safe(tar, dest)
+    except (tarfile.TarError, ValueError, OSError) as exc:
+        extract_err = str(exc)
+        safe_killpg(proc.pid, signal.SIGKILL, own_group=True)
+    finally:
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+    with state_lock:
+        done = True
+    timer.cancel()
+    try:
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        with state_lock:
+            timed_out = True
+            safe_killpg(proc.pid, signal.SIGKILL, own_group=True)
+        rc = proc.wait()
+    err_thread.join(timeout=1.0)
+    with err_lock:
+        err_msg = bytes(err_buf).decode(errors="replace").strip()
+    if timed_out:
+        return 1, f"pull timed out after {timeout:g}s"
+    if extract_err:
+        return 1, f"{extract_err}: {err_msg}" if err_msg else extract_err
+    if rc != 0:
+        return 1, err_msg or "pull failed"
+    return 0, ""
+
+
+def _zip_dir_preserving_symlinks(staged: Path, dest_zip: Path) -> None:
+    """Create a zip archive from staged without dereferencing symlinks."""
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root_str, dirnames, filenames in os.walk(staged, followlinks=False):
+            root = Path(root_str)
+            if not dirnames and not filenames and root != staged:
+                rel_dir = root.relative_to(staged).as_posix() + "/"
+                zi = zipfile.ZipInfo(rel_dir)
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFDIR | 0o755) << 16
+                zf.writestr(zi, b"")
+            for name in (*dirnames, *filenames):
+                full = root / name
+                rel = full.relative_to(staged).as_posix()
+                if full.is_symlink():
+                    zi = zipfile.ZipInfo(rel)
+                    zi.create_system = 3
+                    zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    zf.writestr(zi, os.readlink(full))
+                elif full.is_file():
+                    zf.write(full, rel)
 
 
 def last_line(text: str) -> str:
@@ -734,7 +1135,7 @@ def echo_off(fd: int) -> bool:
     read back the settings the program put on its own end, so this is the one
     signal that does not depend on how the question happens to be worded.
     """
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(OSError, ValueError, termios.error):
         return not termios.tcgetattr(fd)[3] & termios.ECHO
     return False
 
@@ -778,7 +1179,137 @@ def pyte_color(name: str) -> str | None:
     return PYTE_COLORS.get(name) or (f"#{name}" if re.fullmatch(r"[0-9a-fA-F]{6}", name) else None)
 
 
-class TerminalPane(Widget):
+def _pane_on_divider(pane: TerminalPane | StreamPane, event: events.MouseEvent) -> bool:
+    return pane.running and pane.content_offset.y > 0 and 0 <= event.y < pane.content_offset.y
+
+
+def _clear_pane_resize(pane: TerminalPane | StreamPane) -> None:
+    if pane._resizing:
+        with contextlib.suppress(Exception):
+            pane.release_mouse()
+        pane._resizing = False
+    pane.set_class(False, "-resizing")
+    pane.set_class(False, "-hover-divider")
+
+
+def _begin_pane_resize(pane: TerminalPane | StreamPane, event: events.MouseDown) -> bool:
+    if not _pane_on_divider(pane, event):
+        return False
+    pane._resizing = True
+    pane.set_class(True, "-resizing")
+    with contextlib.suppress(Exception):
+        pane.capture_mouse()
+    event.stop()
+    event.prevent_default()
+    return True
+
+
+def _move_pane_resize(pane: TerminalPane | StreamPane, event: events.MouseMove) -> bool:
+    if not pane._resizing:
+        return False
+    pane.panel._resize_pane_to(pane, event.screen_y)
+    event.stop()
+    event.prevent_default()
+    return True
+
+
+def _end_pane_resize(pane: TerminalPane | StreamPane, event: events.MouseUp) -> bool:
+    if not pane._resizing:
+        return False
+    with contextlib.suppress(Exception):
+        pane.release_mouse()
+    pane._resizing = False
+    pane.set_class(False, "-resizing")
+    pane.set_class(_pane_on_divider(pane, event), "-hover-divider")
+    event.stop()
+    event.prevent_default()
+    return True
+
+
+class _SelectMixin:
+    """Shared mouse text-selection state and copy-on-select behavior."""
+
+    selection_start: tuple[int, int] | None = None
+    selection_end: tuple[int, int] | None = None
+    _selecting: bool = False
+
+    @property
+    def has_selection(self) -> bool:
+        return (
+            self.selection_start is not None
+            and self.selection_end is not None
+            and self.selection_start != self.selection_end
+        )
+
+    @property
+    def selection_bounds(self) -> tuple[int, int, int, int] | None:
+        if not self.has_selection or not self.selection_start or not self.selection_end:
+            return None
+        (x0, y0), (x1, y1) = self.selection_start, self.selection_end
+        if (y0, x0) > (y1, x1):
+            (x0, y0), (x1, y1) = (x1, y1), (x0, y0)
+        return x0, y0, x1, y1
+
+    def get_selected_text(self) -> str:
+        raise NotImplementedError
+
+    def _after_selection(self) -> None:
+        pass
+
+    def clear_selection(self) -> None:
+        w: Any = self
+        if self._selecting:
+            with contextlib.suppress(Exception):
+                w.release_mouse()
+            self._selecting = False
+        if self.selection_start is not None or self.selection_end is not None:
+            self.selection_start = None
+            self.selection_end = None
+            self._after_selection()
+            w.refresh()
+
+    def _begin_mouse_select(self, cell: tuple[int, int]) -> None:
+        w: Any = self
+        with contextlib.suppress(Exception):
+            w.capture_mouse()
+        self._selecting = True
+        self.selection_start = cell
+        self.selection_end = cell
+        w.refresh()
+
+    def _finish_mouse_select(self, end_cell: tuple[int, int]) -> None:
+        w: Any = self
+        with contextlib.suppress(Exception):
+            w.release_mouse()
+        self._selecting = False
+        self.selection_end = end_cell
+        if self.selection_start != self.selection_end and (text := self.get_selected_text()):
+            w.app.copy_to_clipboard(text)
+            w.app.notify(f"copied selection ({len(text)} chars)")
+        else:
+            self.selection_start = None
+            self.selection_end = None
+        self._after_selection()
+        w.refresh()
+
+
+class _TrackingHistoryScreen(pyte.HistoryScreen):
+    """pyte HistoryScreen that counts rows evicted past the scrollback maxlen."""
+
+    def __init__(self, columns: int, lines: int, history: int = 10000) -> None:
+        super().__init__(columns, lines, history=history)
+        self.evicted = 0
+
+    def index(self) -> None:
+        top = self.history.top
+        full = bool(top.maxlen and len(top) >= top.maxlen)
+        first = top[0] if full else None
+        super().index()
+        if full and top and top[0] is not first:
+            self.evicted += 1
+
+
+class TerminalPane(Widget, _SelectMixin):
     """An interactive tool running on a real pty, drawn inside the panel.
 
     objection and the frida REPL are prompt_toolkit programs: they need a tty,
@@ -796,8 +1327,8 @@ class TerminalPane(Widget):
         Binding("f8", "leave_terminal", "leave", key_display="f8"),
     ]
 
-    def __init__(self, panel: DevicePanel) -> None:
-        super().__init__(id=f"term-{panel.uid}")
+    def __init__(self, panel: DevicePanel, pane_id: str | None = None) -> None:
+        super().__init__(id=pane_id or f"term-{panel.uid}")
         self.panel = panel
         self.proc: subprocess.Popen | None = None
         self.fd: int | None = None
@@ -808,37 +1339,77 @@ class TerminalPane(Widget):
         # without this a second keypress starts a second process and orphans the
         # first, whose pty nobody ever reads or closes.
         self.starting = False
+        self._spawn_gen: int = 0
+        self._eof_timer: Any = None
         self.exited: int | None = None
         self.vt: pyte.HistoryScreen | None = None
         self.stream: pyte.ByteStream | None = None
         self._styles: dict[tuple, Style] = {}
         self.history_offset: int = 0
-        self.selection_start: tuple[int, int] | None = None
-        self.selection_end: tuple[int, int] | None = None
-        self._selecting: bool = False
+        self._write_buf = bytearray()
+        self._writing: bool = False
+        self._resizing: bool = False
 
     @property
-    def has_selection(self) -> bool:
-        return (
-            self.selection_start is not None
-            and self.selection_end is not None
-            and self.selection_start != self.selection_end
-        )
+    def tab_name(self) -> str:
+        base = Path(self.command).name or "tool"
+        if base == "ssh" or (base == "adb" and "shell" in self.label):
+            return "shell"
+        return base
 
-    def clear_selection(self) -> None:
-        if self._selecting:
-            with contextlib.suppress(Exception):
-                self.release_mouse()
-            self._selecting = False
-        if self.selection_start is not None or self.selection_end is not None:
-            self.selection_start = None
-            self.selection_end = None
-            self._update_border_subtitle()
-            self.refresh()
+    def _live_count(self) -> int:
+        return len(self.panel._live_panes()) if hasattr(self.panel, "_live_panes") else 1
+
+    def _close_fd(self) -> None:
+        self._write_buf.clear()
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        self._writing = False
+        with contextlib.suppress(RuntimeError, ValueError, OSError):
+            loop = asyncio.get_running_loop()
+            loop.remove_reader(fd)
+            loop.remove_writer(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+    def _write_pty(self, data: bytes) -> None:
+        if self.fd is None or not data:
+            return
+        self._write_buf.extend(data)
+        self._flush_pty()
+
+    def _flush_pty(self) -> None:
+        if self.fd is None:
+            return
+        while self._write_buf:
+            try:
+                wrote = os.write(self.fd, self._write_buf)
+            except BlockingIOError:
+                if not self._writing:
+                    with contextlib.suppress(RuntimeError, ValueError, OSError):
+                        asyncio.get_running_loop().add_writer(self.fd, self._flush_pty)
+                        self._writing = True
+                return
+            except OSError:
+                self._write_buf.clear()
+                break
+            del self._write_buf[:wrote]
+        if self._writing and self.fd is not None:
+            with contextlib.suppress(RuntimeError, ValueError, OSError):
+                asyncio.get_running_loop().remove_writer(self.fd)
+            self._writing = False
+
+    def _after_selection(self) -> None:
+        self._update_border_subtitle()
 
     @property
     def running(self) -> bool:
-        return (self.proc is not None and self.proc.poll() is None) or self.exited is not None
+        return (
+            (self.proc is not None and (self.proc.poll() is None or self.fd is not None))
+            or self.exited is not None
+            or self._eof_timer is not None
+        )
 
     def start(self, cmd: list[str], label: str = "") -> None:
         """Run cmd in the pane, showing label for it.
@@ -852,6 +1423,8 @@ class TerminalPane(Widget):
             self.panel.write("[yellow]a tool is already running in this panel")
             return
         self.starting = True
+        self._spawn_gen += 1
+        gen = self._spawn_gen
         self.command, self.argv = cmd[0], list(cmd)
         self.label = label or shlex.join(cmd)
         # In the pane's own border: with frida and objection taking a dozen
@@ -862,69 +1435,73 @@ class TerminalPane(Widget):
         # The pane has no height until the panel switches to the running layout,
         # and pyte's resize() wipes the screen — so spawn only once the layout
         # has settled, or the program's first output is erased under it.
-        self.panel.set_class(True, "running")
-        self.call_after_refresh(self._spawn, cmd)
+        self.panel._pane_started(self)
+        self.call_after_refresh(self._spawn, cmd, gen)
 
-    def _spawn(self, cmd: list[str]) -> None:
+    def _vt_dims(self, default_cols: int = 20, default_rows: int = 5) -> tuple[int, int]:
+        cols = self.content_size.width or self.size.width or default_cols
+        rows = self.content_size.height or self.size.height or default_rows
+        return max(20, cols), max(5, rows)
+
+    def _spawn(self, cmd: list[str], gen: int = 0) -> None:
         # Stopped in the frame between start() and here — shutdown() does
         # exactly that on an unplug — so there is nothing to spawn any more,
         # and _teardown has already put the layout back.
-        if not self.starting:
+        if not self.starting or (gen and gen != self._spawn_gen):
             return
         self.starting = False
         # is_attached, not is_mounted: a removed widget answers True to the
         # second one for as long as it exists, so it never caught the panel
         # closing under a spawn. See MOABile.keep_focus_alive.
         if not self.is_attached:               # panel closed before the layout settled
-            self.panel.set_class(False, "running")
+            self.panel._pane_closed(self)
             return
-        cols, rows = max(20, self.size.width or 80), max(5, self.size.height or 24)
-        self.vt = pyte.HistoryScreen(cols, rows, history=10000)
+        cols, rows = self._vt_dims(80, 24)
+        self.vt = _TrackingHistoryScreen(cols, rows, history=10000)
         self.stream = pyte.ByteStream(self.vt)
         try:
             # Its own controlling terminal: without one, job control and ctrl-c
             # never reach the program. See spawn_on_pty().
             self.proc, master = spawn_on_pty(
                 cmd, env={**os.environ, "TERM": "xterm-256color"}, size=(rows, cols))
-        except OSError as exc:
-            self.panel.set_class(False, "running")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.vt = self.stream = None
+            self.panel._pane_closed(self)
             self.panel.fail(f"{cmd[0]}: {exc}")
             return
+        os.set_blocking(master, False)
         self.fd = master
         asyncio.get_running_loop().add_reader(master, self._readable)
         self.panel.write(f"[dim]$ {escape(self.label)}   (f8 leaves the pane)")
-        self.border_subtitle = " [dim]f8: leave pane[/] "
-        self.focus()
+        self._update_border_subtitle()
+        self.panel._sync_tabs()
+        if not self.has_class("-inactive") and getattr(self.panel, "_active_pane", self) is self:
+            self.focus()
 
-    def stop(self) -> None:
-        self.starting = False
-        self.exited = None
-        self.history_offset = 0
-        self.clear_selection()
-        if self.running and self.proc:
-            reap(self.proc)
-            if self.proc.poll() is None:      # ignored the terminate: insist
-                safe_killpg(getattr(self.proc, "pid", None), signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.proc.wait(timeout=2)
-        self._teardown()
+    def stop(self, *, sync: bool = True) -> None:
+        self._teardown(sync=sync)
 
-    def _teardown(self) -> None:
+    def _teardown(self, *, sync: bool = True) -> None:
+        self._spawn_gen += 1
+        if self._eof_timer is not None:
+            self._eof_timer.stop()
+            self._eof_timer = None
         was_paused = self.exited is not None
         self.exited = None
         self.history_offset = 0
         self.clear_selection()
-        if self.fd is not None:
-            with contextlib.suppress(RuntimeError, ValueError, OSError):
-                asyncio.get_running_loop().remove_reader(self.fd)
-            os.close(self.fd)
-            self.fd = None
+        self._close_fd()
         # What the tool printed belongs to the tool's pane, not to the panel
         # log: dumping its last screen there mixed a frida session into the
         # record of what was run against the device. Only the exit is noted.
-        code = self.proc.poll() if self.proc else None
-        reap(self.proc)
-        self.proc = None
+        proc, self.proc = self.proc, None
+        code = proc.poll() if proc else None
+        if proc is not None and code is None:
+            if not sync and self.is_attached and self.app.is_running:
+                safe_killpg(getattr(proc, "pid", None), signal.SIGTERM, own_group=True)
+                self.app.run_worker(lambda p=proc: _reap_force(p), thread=True, group="reap")
+            else:
+                _reap_force(proc)
         self.starting = False
         if self.vt is not None and not was_paused:
             # The one place a tool's exit is reported: both ways out of a tool
@@ -934,67 +1511,82 @@ class TerminalPane(Widget):
             name = escape(self.command)
             self.panel.write(f"[red]{name} exited with {code}" if code and code > 0
                              else f"[dim]{name} exited[/]")
-        self.clear_selection()
         self.vt = self.stream = None
+        self._styles.clear()
         self.border_subtitle = ""
-        self.panel.set_class(False, "running")
-        if self.panel.is_attached:       # is_attached: see _spawn
-            self.panel.focus()
+        _clear_pane_resize(self)
+        self.panel._pane_closed(self)
 
-    def get_history_text(self) -> str:
-        """Return the full scrollback history plus current screen lines."""
-        if not self.vt:
-            return ""
-        lines: list[str] = []
-        if hasattr(self.vt, "history") and hasattr(self.vt.history, "top"):
-            cols = self.vt.columns
-            for row in self.vt.history.top:
-                line = "".join(row[x].data for x in range(cols)).rstrip()
-                lines.append(line)
-        for line in self.vt.display:
-            lines.append(line.rstrip())
-        return "\n".join(lines).strip("\n")
+    def _finish_eof(self, gen: int = 0) -> None:
+        self._eof_timer = None
+        if (gen and gen != self._spawn_gen) or self.vt is None or self.exited is not None:
+            return
+        code = self.proc.poll() if self.proc else 0
+        if code is not None and code > 0 and code not in (130, 143):
+            self._pause_on_exit(code)
+            return
+        self._teardown(sync=False)
 
     def _readable(self) -> None:
         try:
             data = os.read(self.fd, 65536) if self.fd is not None else b""
+        except BlockingIOError:
+            return
         except OSError:
             data = b""
         if not data:
-            if self.proc and self.proc.poll() is None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.proc.wait(timeout=0.1)
-            code = self.proc.poll() if self.proc else 0
-            if code is not None and code > 0 and code not in (130, 143):
-                self._pause_on_exit(code)
+            self._close_fd()
+            if (
+                self.proc is not None
+                and self.proc.poll() is None
+                and self.is_attached
+                and self.app.is_running
+            ):
+                gen = self._spawn_gen
+                self._eof_timer = self.set_timer(
+                    0.05, lambda: self._finish_eof(gen), name="pty-eof",
+                )
                 return
-            self._teardown()
+            self._finish_eof(self._spawn_gen)
             return
         assert self.stream
+        top_before = self.max_history_offset
+        evicted_before = getattr(self.vt, "evicted", 0)
         self.stream.feed(data)
+        evicted_delta = getattr(self.vt, "evicted", 0) - evicted_before
+        delta = max(0, self.max_history_offset - top_before) + evicted_delta
+        if self.history_offset > 0:
+            self.history_offset = min(self.max_history_offset, self.history_offset + delta)
+            self._update_border_subtitle()
+        if (
+            evicted_delta > 0
+            and self.selection_start is not None
+            and self.selection_end is not None
+        ):
+            sx, sy = self.selection_start
+            ex, ey = self.selection_end
+            nsy, ney = sy - evicted_delta, ey - evicted_delta
+            if nsy < 0 or ney < 0:
+                self.clear_selection()
+            else:
+                self.selection_start = (sx, nsy)
+                self.selection_end = (ex, ney)
         self.refresh()
 
     def _pause_on_exit(self, code: int) -> None:
         """Keep the terminal pane visible when a tool crashes or exits non-zero,
         so errors and tracebacks can be read rather than disappearing in a flash."""
-        if self.fd is not None:
-            with contextlib.suppress(RuntimeError, ValueError, OSError):
-                asyncio.get_running_loop().remove_reader(self.fd)
-            os.close(self.fd)
-            self.fd = None
+        self._close_fd()
         self.exited = code
         name = escape(self.command)
         self.panel.write(f"[red]{name} exited with {code} — pane kept open to inspect error[/]")
-        self.border_subtitle = (
-            f" [bold red]exited with code {code} · enter / esc close[/] "
-        )
+        self._update_border_subtitle()
+        self.panel._sync_tabs()
         self.refresh()
 
-    def action_leave(self) -> None:
+    def action_leave_terminal(self) -> None:
         """Hand focus back to the panel; the tool keeps running."""
         self.panel.focus()
-
-    action_leave_terminal = action_leave
 
     @property
     def max_history_offset(self) -> int:
@@ -1006,30 +1598,10 @@ class TerminalPane(Widget):
             return len(self.vt.history.top)
         return 0
 
-    def get_all_rows(self) -> list[Any]:
-        if not self.vt:
-            return []
-        lines = self.vt.lines
-        top_rows = (
-            list(self.vt.history.top)
-            if hasattr(self.vt, "history") and hasattr(self.vt.history, "top")
-            else []
-        )
-        return top_rows + [self.vt.buffer[y] for y in range(lines)]
-
     @property
     def current_history_start(self) -> int:
         top = self.max_history_offset
         return max(0, top - min(self.history_offset, top))
-
-    @property
-    def selection_bounds(self) -> tuple[int, int, int, int] | None:
-        if not self.has_selection or not self.selection_start or not self.selection_end:
-            return None
-        (x0, y0), (x1, y1) = self.selection_start, self.selection_end
-        if (y0, x0) > (y1, x1):
-            (x0, y0), (x1, y1) = (x1, y1), (x0, y0)
-        return (x0, y0, x1, y1)
 
     def get_visible_rows(self) -> list[Any]:
         if not self.vt:
@@ -1038,23 +1610,26 @@ class TerminalPane(Widget):
         if self.history_offset == 0 or not self.max_history_offset:
             return [self.vt.buffer[y] for y in range(lines)]
         start = self.current_history_start
-        hist = list(itertools.islice(self.vt.history.top, start, start + lines))
+        top = self.vt.history.top
+        hist = [top[i] for i in range(start, min(start + lines, len(top)))]
         return hist + [self.vt.buffer[y] for y in range(lines - len(hist))]
 
     def get_selected_text(self) -> str:
         if not (sel := self.selection_bounds) or not self.vt:
             return ""
         x0, y0, x1, y1 = sel
-        all_rows = self.get_all_rows()
+        top = self.vt.history.top if hasattr(self.vt, "history") else ()
+        top_len = len(top)
+        total = top_len + self.vt.lines
         cols = self.vt.columns
         extracted: list[str] = []
 
-        for y in range(y0, min(y1 + 1, len(all_rows))):
-            row = all_rows[y]
+        for y in range(y0, min(y1 + 1, total)):
+            row = top[y] if y < top_len else self.vt.buffer[y - top_len]
             xs = x0 if y == y0 else 0
             xe = x1 if y == y1 else cols - 1
             line_str = "".join(
-                row[x].data or " " for x in range(xs, min(xe + 1, cols))
+                row[x].data for x in range(xs, min(xe + 1, cols))
             ).rstrip()
             extracted.append(line_str)
 
@@ -1075,20 +1650,21 @@ class TerminalPane(Widget):
         self.refresh()
 
     def _update_border_subtitle(self) -> None:
+        hint = "f6/f7: switch · f8: leave pane" if self._live_count() > 1 else "f8: leave pane"
         if self.exited is not None:
             self.border_subtitle = (
                 f" [bold red]exited with code {self.exited} · enter / esc close[/] "
             )
-        elif self.has_selection:
+        elif self.has_selection and not self._selecting:
             self.border_subtitle = " [bold green]copied selection[/] · [dim]esc clear[/] "
         elif self.history_offset > 0:
             max_offset = self.max_history_offset
             self.border_subtitle = (
                 f" [bold yellow]▲ scroll -{self.history_offset}/{max_offset}[/] · "
-                f"[dim]f8: leave pane[/] "
+                f"[dim]{hint}[/] "
             )
         elif self.running:
-            self.border_subtitle = " [dim]f8: leave pane[/] "
+            self.border_subtitle = f" [dim]{hint}[/] "
         else:
             self.border_subtitle = ""
 
@@ -1118,23 +1694,26 @@ class TerminalPane(Widget):
                 self.selection_end = self._mouse_cell(event)
                 self.refresh()
 
+    def on_leave(self) -> None:
+        if not self._resizing:
+            self.set_class(False, "-hover-divider")
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if not self.running or not self.vt or event.button != 1:
+            return
+        if _begin_pane_resize(self, event):
             return
         adj_y = event.y - self.content_offset.y
         if adj_y < 0 or adj_y >= self.vt.lines:
             return
         self.focus()
-        with contextlib.suppress(Exception):
-            self.capture_mouse()
-        self._selecting = True
-        cell = self._mouse_cell(event)
-        self.selection_start = cell
-        self.selection_end = cell
-        self.refresh()
+        self._begin_mouse_select(self._mouse_cell(event))
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
+        if _move_pane_resize(self, event):
+            return
         if not self._selecting or not self.vt:
+            self.set_class(_pane_on_divider(self, event), "-hover-divider")
             return
         rows = self.vt.lines
         adj_y = event.y - self.content_offset.y
@@ -1146,35 +1725,32 @@ class TerminalPane(Widget):
         self.refresh()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
+        if _end_pane_resize(self, event):
+            return
         if not self._selecting or not self.vt:
             return
-        with contextlib.suppress(Exception):
-            self.release_mouse()
-        self._selecting = False
-        self.selection_end = self._mouse_cell(event)
-        if self.selection_start != self.selection_end:
-            text = self.get_selected_text()
-            if text:
-                self.app.copy_to_clipboard(text)
-                self.app.notify(f"copied selection ({len(text)} chars)")
-        else:
-            self.selection_start = None
-            self.selection_end = None
-        self._update_border_subtitle()
-        self.refresh()
+        self._finish_mouse_select(self._mouse_cell(event))
 
     def on_paste(self, event: events.Paste) -> None:
         if not self.running or self.fd is None:
             return
         event.stop()
         event.prevent_default()
+        had_scroll = self.history_offset > 0
         self.history_offset = 0
         self.clear_selection()
+        if had_scroll:
+            self._update_border_subtitle()
+            self.refresh()
         if event.text:
-            with contextlib.suppress(OSError):
-                os.write(self.fd, event.text.encode("utf-8"))
+            self._write_pty(event.text.encode("utf-8"))
 
     def on_key(self, event: events.Key) -> None:
+        if event.key in ("f6", "f7") and self._live_count() > 1:
+            self.panel.cycle_pane(-1 if event.key == "f6" else 1)
+            event.stop()
+            event.prevent_default()
+            return
         if event.key.lower() in ("shift+pageup", "shift+page_up"):
             self.scroll_up(max(1, self.size.height // 2))
             event.stop()
@@ -1223,23 +1799,10 @@ class TerminalPane(Widget):
             event.prevent_default()
             return
         if self.exited is not None:
-            if event.key.lower() == "ctrl+c":
-                code = self.exited
-                cmd = self.command
-                plain_text = self.get_history_text() or self.render().plain.strip()
-                self._teardown()
-                self.app.copy_to_clipboard(plain_text)
-                self.app.notify(f"copied terminal output ({len(plain_text)} chars)")
-                self.app.push_screen(TextViewerScreen(
-                    f"Terminal error · {cmd} (exit code {code})", plain_text
-                ))
-                event.stop()
-                event.prevent_default()
-                return
-            self._teardown()
-            if event.key.lower() in ("escape", "enter", "space", "q", "f8"):
-                event.stop()
-                event.prevent_default()
+            if event.key.lower() in ("escape", "enter", "space", "q", "f8", "ctrl+c"):
+                self._teardown(sync=False)
+            event.stop()
+            event.prevent_default()
             return
         # f8 first: this handler stops every key before bindings are looked at,
         # so the way out of the pane has to be let through here or it is eaten
@@ -1249,6 +1812,7 @@ class TerminalPane(Widget):
         if self.history_offset > 0:
             self.history_offset = 0
             self._update_border_subtitle()
+            self.refresh()
         if self.has_selection:
             self.clear_selection()
         event.stop()
@@ -1262,21 +1826,65 @@ class TerminalPane(Widget):
         if data is None and event.character:
             data = event.character.encode()
         if data:
-            # EIO: the child can go between the poll() above and here, and an
-            # exception out of a key handler takes the whole app with it.
-            with contextlib.suppress(OSError):
-                os.write(self.fd, data)
+            self._write_pty(data)
+
+    def _resize_vt(self, rows: int, cols: int) -> None:
+        """Resize pyte screen while preserving scrollback and visible lines."""
+        assert self.vt
+        vt = self.vt
+        old_rows, old_cols = vt.lines, vt.columns
+        if rows < old_rows:
+            cy = min(vt.cursor.y, old_rows - 1)
+            drop = max(0, cy - rows + 1)
+            for y in range(drop):
+                vt.history.top.append(vt.buffer[y])
+            if drop:
+                for y in range(rows):
+                    vt.buffer[y] = vt.buffer[y + drop]
+            for y in range(rows, old_rows):
+                vt.buffer.pop(y, None)
+            vt.cursor.y = max(0, cy - drop)
+        elif rows > old_rows:
+            pull = min(rows - old_rows, len(vt.history.top))
+            if pull:
+                restored = [vt.history.top.pop() for _ in range(pull)][::-1]
+                for y in range(old_rows - 1, -1, -1):
+                    vt.buffer[y + pull] = vt.buffer[y]
+                for y, row in enumerate(restored):
+                    for k in [x for x in row if x >= cols]:
+                        row.pop(k, None)
+                    vt.buffer[y] = row
+                vt.cursor.y = min(rows - 1, vt.cursor.y + pull)
+        if cols < old_cols:
+            for line in vt.buffer.values():
+                for x in [k for k in line if k >= cols]:
+                    line.pop(x, None)
+        if cols != old_cols:
+            vt.tabstops = set(range(8, cols, 8))
+        vt.cursor.x = min(vt.cursor.x, cols - 1)
+        vt.lines, vt.columns = rows, cols
+        vt.set_margins()
+        vt.dirty.update(range(rows))
 
     def on_resize(self) -> None:
-        self.history_offset = 0
-        self.clear_selection()
-        if self.running and self.vt and self.fd is not None:
-            cols, rows = max(20, self.size.width), max(5, self.size.height)
+        if (
+            self.running
+            and self.vt
+            and not self.has_class("-inactive")
+            and (self.content_size.width or self.size.width)
+            and (self.content_size.height or self.size.height)
+        ):
+            cols, rows = self._vt_dims()
             if (rows, cols) == (self.vt.lines, self.vt.columns):
-                return                       # pyte's resize() clears the screen
-            self.vt.resize(rows, cols)
-            _set_winsize(self.fd, rows, cols)
-            safe_killpg(getattr(self.proc, "pid", None), signal.SIGWINCH)
+                return
+            self.history_offset = 0
+            self.clear_selection()
+            self._resize_vt(rows, cols)
+            if self.fd is not None:
+                _set_winsize(self.fd, rows, cols)
+                safe_killpg(getattr(self.proc, "pid", None), signal.SIGWINCH)
+            self._update_border_subtitle()
+            self.refresh()
 
     def render(self) -> Text:
         if not self.vt:
@@ -1285,32 +1893,30 @@ class TerminalPane(Widget):
         show_cursor = self.history_offset == 0 and not cursor.hidden
         out = Text()
         rows = self.get_visible_rows()
-
         sel = self.selection_bounds
-
+        cols = self.vt.columns
         num_rows = len(rows)
         start = self.current_history_start
         for y, row in enumerate(rows):
             # Runs of identical style, so a full repaint is a few dozen spans
             # instead of one per character cell.
             abs_row = start + y
+            sel_lo, sel_hi = cols, -1
+            if sel is not None:
+                x0, y0, x1, y1 = sel
+                if y0 == y1 == abs_row:
+                    sel_lo, sel_hi = x0, x1
+                elif y0 < abs_row < y1:
+                    sel_lo, sel_hi = 0, cols - 1
+                elif abs_row == y0 and y0 != y1:
+                    sel_lo, sel_hi = x0, cols - 1
+                elif abs_row == y1 and y0 != y1:
+                    sel_lo, sel_hi = 0, x1
             run, style = "", None
-            for x in range(self.vt.columns):
+            for x in range(cols):
                 char = row[x]
                 is_cursor = show_cursor and y == cursor.y and x == cursor.x
-                is_selected = False
-                if sel is not None:
-                    x0, y0, x1, y1 = sel
-                    if y0 == y1:
-                        is_selected = abs_row == y0 and x0 <= x <= x1
-                    elif abs_row == y0:
-                        is_selected = x >= x0
-                    elif abs_row == y1:
-                        is_selected = x <= x1
-                    elif y0 < abs_row < y1:
-                        is_selected = True
-
-                is_rev = bool(is_cursor ^ char.reverse ^ is_selected)
+                is_rev = bool(is_cursor ^ char.reverse ^ (sel_lo <= x <= sel_hi))
                 key = (
                     char.fg,
                     char.bg,
@@ -1322,6 +1928,8 @@ class TerminalPane(Widget):
                 # Building a Style per cell per repaint dominated the cost of
                 # drawing the pane; there are only a handful of distinct ones.
                 if (here := self._styles.get(key)) is None:
+                    if len(self._styles) >= 4096:
+                        self._styles.clear()
                     here = self._styles[key] = Style(
                         color=pyte_color(char.fg),
                         bgcolor=pyte_color(char.bg),
@@ -1333,7 +1941,7 @@ class TerminalPane(Widget):
                 if here is not style:
                     out.append(run, style)
                     run, style = "", here
-                run += char.data or " "
+                run += char.data
             out.append(run, style)
             if y != num_rows - 1:
                 out.append("\n")
@@ -1346,8 +1954,16 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def _kill_and_wait(proc: subprocess.Popen, sig: int) -> None:
+    safe_killpg(getattr(proc, "pid", None), sig, own_group=True)
+    with contextlib.suppress(
+        subprocess.TimeoutExpired, ProcessLookupError, OSError, AttributeError
+    ):
+        proc.wait(timeout=2)
+
+
 def reap(proc: subprocess.Popen | None) -> None:
-    """Stop a long-lived process this app started, and wait for it.
+    """Send SIGTERM to a long-lived process group and wait briefly for exit.
 
     The whole group, because half of these spawn a child that holds the work
     — scrcpy runs adb, and killing the parent alone leaves it — and every one
@@ -1355,16 +1971,34 @@ def reap(proc: subprocess.Popen | None) -> None:
     child and its own children. Waited for either way: a terminated child
     nobody waits on stays a zombie for as long as the app runs.
 
-    SIGTERM and no escalation: the one place a program is given no choice is
-    the tool pane, which insists with a SIGKILL of its own afterwards.
+    Used as the initial graceful termination step by _reap_force(), which
+    escalates to SIGKILL if the process group ignores SIGTERM.
     """
     if not proc or proc.poll() is not None:
         return
-    safe_killpg(getattr(proc, "pid", None), signal.SIGTERM)
-    with contextlib.suppress(
-        subprocess.TimeoutExpired, ProcessLookupError, OSError, AttributeError
-    ):
-        proc.wait(timeout=2)
+    _kill_and_wait(proc, signal.SIGTERM)
+
+
+def _reap_force(proc: subprocess.Popen) -> None:
+    """Terminate a process group, escalating to SIGKILL if it ignores SIGTERM."""
+    reap(proc)
+    if proc.poll() is None:
+        _kill_and_wait(proc, signal.SIGKILL)
+
+
+def _drain_pipe_lines(pipe: IO[bytes] | None, buf: deque[str]) -> None:
+    """Drain stderr lines from a child process into buf until EOF."""
+    if pipe is None:
+        return
+    try:
+        for raw in pipe:
+            if line := raw.decode(errors="replace").strip():
+                buf.append(line)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
 
 
 def spawn_on_pty(argv: list[str], env: dict[str, str] | None = None,
@@ -1397,7 +2031,7 @@ def spawn_on_pty(argv: list[str], env: dict[str, str] | None = None,
             argv, stdin=secondary, stdout=secondary, stderr=secondary,
             preexec_fn=child,  # noqa: PLW1509 — see child()
             env=env, close_fds=True)
-    except OSError:
+    except BaseException:
         os.close(primary)
         os.close(secondary)
         raise
@@ -1414,6 +2048,51 @@ class ValueItem(ListItem):
         self.value = value
         if value.endswith("/"):
             self.add_class("-dir")
+
+
+class NavListView(ListView):
+    """ListView whose pageup/pagedown/home/end move the cursor, not just scroll."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("pageup", "cursor_page_up", "page up", show=False),
+        Binding("pagedown", "cursor_page_down", "page down", show=False),
+        Binding("home", "cursor_home", "first", show=False),
+        Binding("end", "cursor_end", "last", show=False),
+    ]
+
+    def _move_cursor(self, target: int) -> None:
+        if count := len(self._nodes):
+            self.index = max(0, min(count - 1, target))
+
+    def _page_step(self) -> int:
+        height = self.scrollable_content_region.height or self.size.height
+        cur = self.highlighted_child
+        item_h = cur.region.height if cur is not None and cur.region.height > 0 else 1
+        return max(1, height // item_h - 1) if height > item_h else 1
+
+    def action_cursor_page_down(self) -> None:
+        self._move_cursor((self.index or 0) + self._page_step())
+
+    def action_cursor_page_up(self) -> None:
+        self._move_cursor((self.index or 0) - self._page_step())
+
+    def action_cursor_home(self) -> None:
+        self._move_cursor(0)
+
+    def action_cursor_end(self) -> None:
+        self._move_cursor(len(self._nodes) - 1)
+
+
+async def _replace_list_items(lv: ListView, items: list[ValueItem]) -> None:
+    """Await clearing stale rows and mounting replacements without late index reset."""
+    if inspect.isawaitable(cleared := lv.clear()):
+        await cleared
+    if items and lv.is_attached:
+        items[0].highlighted = True
+        mounted = lv.extend(items)
+        lv.index = 0
+        if inspect.isawaitable(mounted):
+            await mounted
 
 
 class BarKey(Static):
@@ -1438,6 +2117,93 @@ class BarKey(Static):
     def on_click(self) -> None:
         """Clickable, the way every key in the bar beside it is."""
         self.app.simulate_key(self.key)
+
+
+class ToolTab(Static):
+    """One clickable tab in a device panel's tool tab bar."""
+
+    def __init__(
+        self,
+        panel: DevicePanel,
+        pane: TerminalPane | StreamPane,
+        index: int,
+        active: bool,
+    ) -> None:
+        super().__init__("")
+        self.panel = panel
+        self.pane = pane
+        self.sync(index, active)
+
+    def sync(self, index: int, active: bool) -> None:
+        mark = " !" if self.pane.exited else (" ·" if self.pane.exited == 0 else "")
+        self.update(f"{index}:{escape(self.pane.tab_name)}{mark} ×")
+        self.set_class(active, "-active")
+        self.set_class(bool(self.pane.exited), "-exited")
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        event.stop()
+        event.prevent_default()
+        if event.button == 2 or (
+            event.button == 1 and self.size.width >= 3 and event.x >= self.size.width - 2
+        ):
+            self.pane.stop(sync=False)
+        elif event.button == 1:
+            self.panel.select_pane(self.pane)
+
+
+def format_log_lines(lines: Iterable[str], keyword: str = "") -> Text:
+    """Render log lines as plain Text, highlighting case-insensitive keyword matches."""
+    text = Text()
+    pat = re.compile(re.escape(keyword), re.IGNORECASE) if keyword else None
+    for i, line in enumerate(lines):
+        if i > 0:
+            text.append("\n")
+        if pat is None:
+            text.append(line)
+            continue
+        pos = 0
+        for m in pat.finditer(line):
+            if m.start() > pos:
+                text.append(line[pos:m.start()])
+            text.append(line[m.start():m.end()], style="bold black on yellow")
+            pos = m.end()
+        text.append(line[pos:])
+    return text
+
+
+def push_history(history: list[str] | None, value: str) -> None:
+    """Append a non-empty entry to an in-memory history list, deduplicated."""
+    if history is not None and (clean := value.strip()):
+        with contextlib.suppress(ValueError):
+            history.remove(clean)
+        history.append(clean)
+
+
+def step_input_history(
+    field: Input,
+    history: list[str] | None,
+    idx: int,
+    draft: str | None,
+    delta: int,
+) -> tuple[int, str | None]:
+    """Cycle an Input widget through session command history, keeping typed drafts."""
+    if not history:
+        return idx, draft
+    if delta < 0:
+        if idx == len(history) or (idx == len(history) - 1 and field.value != history[-1]):
+            draft = field.value
+            idx = len(history)
+        if idx > 0:
+            idx -= 1
+            field.value = history[idx]
+            field.action_end()
+        return idx, draft
+    limit = len(history) if draft is not None else len(history) - 1
+    if idx < limit:
+        idx += 1
+        field.value = (draft or "") if idx == len(history) else history[idx]
+        field.action_end()
+    return idx, draft
 
 
 class LogoScreen(ModalScreen[None]):
@@ -1526,7 +2292,8 @@ class DepsScreen(ModalScreen[str]):
                     # in its column instead of starting again at the border.
                     yield Static(f"[dim]from {tool.source}[/]", classes="how")
             if self.blocked:
-                names = ", ".join(t.name for t in self.missing)
+                needed = [t.name for t in self.missing if not (self.ready and t.family)]
+                names = ", ".join(needed)
                 yield Static(f"\n[$error]install {names} first.[/]  [dim]r recheck · q quit[/]")
             else:
                 # Which families this leaves usable, because the missing rows
@@ -1598,71 +2365,212 @@ class AskScreen(ModalScreen[str | None]):
         with contextlib.suppress(NoMatches):
             self.query_one("#answer", Input).focus()
 
-    def action_history_prev(self) -> None:
-        """Recall previous entry in history (up arrow)."""
+    def _step_history(self, delta: int) -> None:
         if not self.history:
             return
-        answer = self.query_one("#answer", Input)
-        if self._history_idx == len(self.history):
-            self._draft = answer.value
-        elif self._history_idx == len(self.history) - 1 and answer.value != self.history[-1]:
-            self._draft = answer.value
-            self._history_idx = len(self.history)
-        if self._history_idx > 0:
-            self._history_idx -= 1
-            answer.value = self.history[self._history_idx]
-            answer.action_end()
+        with contextlib.suppress(NoMatches):
+            self._history_idx, self._draft = step_input_history(
+                self.query_one("#answer", Input), self.history,
+                self._history_idx, self._draft, delta,
+            )
+
+    def action_history_prev(self) -> None:
+        """Recall previous entry in history (up arrow)."""
+        self._step_history(-1)
 
     def action_history_next(self) -> None:
         """Recall next entry in history (down arrow)."""
-        if not self.history:
-            return
-        limit = len(self.history) if self._draft is not None else len(self.history) - 1
-        if self._history_idx >= limit:
-            return
-        answer = self.query_one("#answer", Input)
-        self._history_idx += 1
-        if self._history_idx == len(self.history):
-            answer.value = self._draft or ""
-        else:
-            answer.value = self.history[self._history_idx]
-        answer.action_end()
+        self._step_history(1)
 
-    def add(self, token: str) -> None:
-        """Append an argument, leaving the cursor after it."""
-        answer = self.query_one("#answer", Input)
-        answer.value = f"{answer.value.strip()} {token}".strip()
-        answer.action_end()
-        answer.focus()
+    def add(self, token: str, *, replace: bool = False) -> None:
+        """Set or append an argument in #answer, leaving the cursor at the end."""
+        with contextlib.suppress(NoMatches):
+            answer = self.query_one("#answer", Input)
+            answer.value = token if replace else f"{answer.value.strip()} {token}".strip()
+            answer.action_end()
+            answer.focus()
 
     @on(Input.Submitted)
     def submitted(self, event: Input.Submitted) -> None:
         val = event.value
-        if self.history is not None and not self.secret:
-            clean = val.strip()
-            if clean:
-                with contextlib.suppress(ValueError):
-                    self.history.remove(clean)
-                self.history.append(clean)
+        if not self.secret:
+            push_history(self.history, val)
         self.dismiss(val)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-class FridaArgsScreen(AskScreen):
-    """The frida argument line, with the two arguments nobody wants to type.
+def _read_presets() -> tuple[dict[str, dict[str, str]], str | None]:
+    """Read saved argument presets from PRESETS, or ({}, err) on read/JSON failure."""
+    if not PRESETS.exists():
+        return {}, None
+    try:
+        raw = json.loads(PRESETS.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, str(exc)
+    if not isinstance(raw, dict):
+        return {}, "presets file must be a JSON object"
+    out: dict[str, dict[str, str]] = {}
+    for kind, group in raw.items():
+        if not isinstance(kind, str) or not isinstance(group, dict):
+            continue
+        entries = {
+            name.strip(): args
+            for name, args in group.items()
+            if isinstance(name, str) and isinstance(args, str)
+            and name.strip() and args.strip()
+        }
+        if entries:
+            out[kind] = entries
+    return out, None
 
-    ctrl+o browses the disk for a script, ctrl+g browses codeshare, and either
-    one appends its flag to what is already there.
+
+def _write_presets(data: dict[str, dict[str, str]]) -> str | None:
+    """Atomically write presets, removing the file and empty dir when none remain."""
+    clean = {kind: entries for kind, entries in data.items() if entries}
+    if not clean:
+        try:
+            PRESETS.unlink(missing_ok=True)
+        except OSError as exc:
+            return str(exc)
+        with contextlib.suppress(OSError):
+            PRESETS.parent.rmdir()
+        return None
+    tmp: Path | None = None
+    try:
+        PRESETS.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".presets-", suffix=".tmp", dir=PRESETS.parent)
+        tmp = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(clean, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, PRESETS)
+    except OSError as exc:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        return str(exc)
+    return None
+
+
+def save_preset(kind: str, name: str, args: str) -> str | None:
+    """Save or overwrite a named preset under `kind`."""
+    data, err = _read_presets()
+    if err is not None:
+        return err
+    data.setdefault(kind, {})[name] = args
+    return _write_presets(data)
+
+
+def delete_preset(kind: str, name: str) -> str | None:
+    """Delete a named preset under `kind`, returning an error string on failure."""
+    data, err = _read_presets()
+    if err is not None:
+        return err
+    group = data.get(kind)
+    if not group or name not in group:
+        return None
+    del group[name]
+    return _write_presets(data)
+
+
+class PresetsScreen(ModalScreen[tuple[str, str] | None]):
+    """Pick, append, or delete saved argument presets for Frida or Objection."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape,q", "close", "cancel"),
+        Binding("a", "append", "append"),
+        Binding("d", "delete", "delete"),
+    ]
+    CSS = modal_css("PresetsScreen", 104, 28) + """
+    PresetsScreen ListView { height: 1fr; max-height: 100%; }
     """
 
-    CSS = modal_css("FridaArgsScreen", 92)
+    def __init__(self, kind: str) -> None:
+        super().__init__()
+        self.kind = kind
+        self.entries: dict[str, str] = {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="box"):
+            yield Static(id="where")
+            yield NavListView(id="presets")
+            yield Static("[dim]enter load · a append · d delete · esc close[/]")
+
+    async def on_mount(self) -> None:
+        await self.refresh_list()
+        if self.is_attached:
+            with contextlib.suppress(NoMatches):
+                self.query_one("#presets", ListView).focus()
+
+    async def refresh_list(self) -> None:
+        data, err = _read_presets()
+        self.entries = dict(
+            sorted(data.get(self.kind, {}).items(), key=lambda kv: kv[0].casefold())
+        )
+        status = f"  [$error]{escape(err)}[/]" if err else f"  ·  {len(self.entries)}"
+        with contextlib.suppress(NoMatches):
+            self.query_one("#where", Static).update(
+                f"[b]{escape(self.kind)} presets[/]{status}"
+                f"  [dim]{escape(str(PRESETS))}[/]"
+            )
+            lv = self.query_one("#presets", ListView)
+            if not self.entries:
+                items = [ValueItem(
+                    "", Text("no presets saved yet — ctrl+s in the prompt saves one", "dim")
+                )]
+            else:
+                items = []
+                for name, args in self.entries.items():
+                    raw = args.replace("\n", " ")
+                    preview = raw[:119] + "…" if len(raw) > 120 else raw
+                    items.append(ValueItem(
+                        name, Text.assemble((name, "bold"), (f"\n  {preview}", "dim"))
+                    ))
+            await _replace_list_items(lv, items)
+
+    def _selected_name(self) -> str:
+        item = self.query_one("#presets", ListView).highlighted_child
+        return item.value if isinstance(item, ValueItem) else ""
+
+    @on(ListView.Selected, "#presets")
+    def picked(self, event: ListView.Selected) -> None:
+        if isinstance(item := event.item, ValueItem) and item.value in self.entries:
+            self.dismiss(("replace", self.entries[item.value]))
+
+    def action_append(self) -> None:
+        if (name := self._selected_name()) in self.entries:
+            self.dismiss(("append", self.entries[name]))
+
+    @work
+    async def action_delete(self) -> None:
+        if (name := self._selected_name()) not in self.entries:
+            return
+        if not await self.app.push_screen_wait(
+            ConfirmScreen(f"delete {self.kind} preset '{name}'", "delete", "cancel")
+        ):
+            return
+        if err := delete_preset(self.kind, name):
+            self.notify(f"could not delete preset: {err}", severity="error")
+            return
+        self.notify(f"deleted {self.kind} preset '{name}'")
+        await self.refresh_list()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ArgsScreen(AskScreen):
+    """Argument prompt with script browsing and named opt-in presets."""
+
+    PRESET_KIND: ClassVar[str] = ""
+    SCRIPT_FLAG: ClassVar[str] = ""
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+o", "pick_local", "open script"),
-        Binding("ctrl+g", "pick_codeshare", "get from codeshare"),
+        Binding("ctrl+p", "pick_preset", "presets"),
+        Binding("ctrl+s", "save_preset", "save preset"),
     ]
-    HINT = "[dim]enter run · ctrl+o open script · ctrl+g get from codeshare · esc cancel[/]"
 
     def __init__(
         self,
@@ -1681,43 +2589,72 @@ class FridaArgsScreen(AskScreen):
     async def action_pick_local(self) -> None:
         if path := await self.app.push_screen_wait(ScriptScreen(self.local_dir)):
             self.local_dir = str(Path(path).parent)
-            self.add(f"-l {shlex.quote(path)}")
+            self.add(f"{self.SCRIPT_FLAG} {shlex.quote(path)}")
+
+    @work
+    async def action_pick_preset(self) -> None:
+        if picked := await self.app.push_screen_wait(PresetsScreen(self.PRESET_KIND)):
+            mode, value = picked
+            self.add(value, replace=(mode != "append"))
+
+    @work
+    async def action_save_preset(self) -> None:
+        current = ""
+        with contextlib.suppress(NoMatches):
+            current = self.query_one("#answer", Input).value.strip()
+        if not current:
+            self.notify("enter arguments before saving a preset", severity="warning")
+            return
+        name = await self.app.push_screen_wait(AskScreen(
+            f"save {self.PRESET_KIND} preset", "",
+            f"name for this group — saved to {PRESETS}",
+        ))
+        if not name or not (name := name.strip()):
+            return
+        data, err = _read_presets()
+        if err is not None:
+            self.notify(f"could not read presets: {err}", severity="error")
+            return
+        if name in data.get(self.PRESET_KIND, {}) and not await self.app.push_screen_wait(
+            ConfirmScreen(f"overwrite {self.PRESET_KIND} preset '{name}'", "overwrite", "cancel")
+        ):
+            return
+        if err := save_preset(self.PRESET_KIND, name, current):
+            self.notify(f"could not save preset: {err}", severity="error")
+            return
+        self.notify(f"saved {self.PRESET_KIND} preset '{name}'")
+
+
+class FridaArgsScreen(ArgsScreen):
+    """The frida argument line, with script, codeshare, and preset pickers."""
+
+    PRESET_KIND = "frida"
+    SCRIPT_FLAG = "-l"
+    CSS = modal_css("FridaArgsScreen", 92)
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+g", "pick_codeshare", "get from codeshare"),
+    ]
+    HINT = (
+        "[dim]enter run · ctrl+o script · ctrl+g codeshare"
+        " · ctrl+p presets · ctrl+s save · esc cancel[/]"
+    )
 
     @work
     async def action_pick_codeshare(self) -> None:
         if slug := await self.app.push_screen_wait(CodeshareScreen()):
-            self.add(f"--codeshare {slug}")
+            self.add(f"--codeshare {shlex.quote(slug)}")
 
 
-class ObjectionArgsScreen(AskScreen):
-    """The objection argument line, for startup commands and scripts.
+class ObjectionArgsScreen(ArgsScreen):
+    """The objection argument line, for startup commands, scripts, and presets."""
 
-    ctrl+o browses the disk for a script to load at startup (--startup-script),
-    and custom startup commands or flags can be typed directly.
-    """
-
+    PRESET_KIND = "objection"
+    SCRIPT_FLAG = "--startup-script"
     CSS = modal_css("ObjectionArgsScreen", 92)
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+o", "pick_local", "open script"),
-    ]
-    HINT = "[dim]enter run · ctrl+o startup script · esc cancel · empty for default[/]"
-
-    def __init__(
-        self,
-        title: str,
-        value: str,
-        hint: str = "",
-        local_dir: str = ".",
-        history: list[str] | None = None,
-    ) -> None:
-        super().__init__(title, value, hint, history=history)
-        self.local_dir = local_dir
-
-    @work
-    async def action_pick_local(self) -> None:
-        if path := await self.app.push_screen_wait(ScriptScreen(self.local_dir)):
-            self.local_dir = str(Path(path).parent)
-            self.add(f"--startup-script {shlex.quote(path)}")
+    HINT = (
+        "[dim]enter run · ctrl+o script · ctrl+p presets"
+        " · ctrl+s save · esc cancel · empty for default[/]"
+    )
 
 
 class ConfirmScreen(ModalScreen[Any]):
@@ -1727,7 +2664,6 @@ class ConfirmScreen(ModalScreen[Any]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "yes", "yes"),
         Binding("n,escape,enter", "no", "no"),
-        Binding("c,v", "custom", "custom", show=False),
     ]
     CSS = modal_css("ConfirmScreen", 92)
 
@@ -1752,84 +2688,11 @@ class ConfirmScreen(ModalScreen[Any]):
     def action_no(self) -> None:
         self.dismiss(False)
 
-    def action_custom(self) -> None:
-        if self.extra:
-            self.dismiss(self.extra[0])
-
     def on_key(self, event: events.Key) -> None:
         if self.extra and event.key == self.extra[0]:
             self.dismiss(self.extra[0])
             event.prevent_default()
             event.stop()
-
-
-class TextViewerScreen(ModalScreen[None]):
-    """Full-screen text viewer for reading, selecting and copying logs."""
-
-    CSS = """
-    TextViewerScreen {
-        align: center middle;
-    }
-    TextViewerScreen > #viewer-box {
-        width: 95%;
-        height: 90%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    TextViewerScreen > #viewer-box > TextArea {
-        height: 1fr;
-        border: solid $panel;
-    }
-    TextViewerScreen > #viewer-box > Static {
-        margin-top: 1;
-    }
-    """
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape,q,enter", "dismiss_viewer", "close"),
-        Binding("ctrl+c", "copy_text", "copy", priority=True),
-        Binding("ctrl+a", "select_all", "select all", priority=True),
-    ]
-
-    def __init__(self, title: str, text: str) -> None:
-        super().__init__()
-        self.title_text = title
-        self.content_text = text
-
-    def compose(self) -> ComposeResult:
-        nlines = len(self.content_text.splitlines())
-        with Vertical(id="viewer-box"):
-            yield Static(f"[b]{escape(self.title_text)}[/]  [dim]({nlines} lines)[/]")
-            yield TextArea(self.content_text, read_only=True, id="viewer-area")
-            yield Static(
-                "[dim]esc / q / enter close · ctrl+c copy · ctrl+a select all[/]"
-            )
-
-    def on_mount(self) -> None:
-        with contextlib.suppress(NoMatches):
-            self.query_one("#viewer-area", TextArea).focus()
-
-    def action_dismiss_viewer(self) -> None:
-        self.dismiss(None)
-
-    def action_copy_text(self) -> None:
-        area = self.query_one("#viewer-area", TextArea)
-        selected = area.selected_text
-        text_to_copy = selected if selected else self.content_text
-        self.app.copy_to_clipboard(text_to_copy)
-        self.notify(f"copied {len(text_to_copy)} characters to clipboard")
-
-    def action_select_all(self) -> None:
-        area = self.query_one("#viewer-area", TextArea)
-        area.select_all()
-
-    def on_mouse_up(self, _event: events.MouseUp) -> None:
-        with contextlib.suppress(NoMatches):
-            area = self.query_one("#viewer-area", TextArea)
-            if area.selected_text:
-                self.app.copy_to_clipboard(area.selected_text)
-                self.notify(f"copied selection ({len(area.selected_text)} chars)")
-
 
 
 class FileList(Vertical):
@@ -1843,21 +2706,6 @@ class FileList(Vertical):
     FileList { width: 1fr; padding: 0 1; }
     FileList > Input { border: none; background: $panel; }
     FileList > ListView { height: 1fr; max-height: 100%; background: transparent; }
-    FileList > ListView > ListItem { background: transparent; color: $foreground; padding: 0 1; }
-    FileList > ListView > ListItem:hover { background: $panel; color: $foreground; }
-    FileList > ListView > ListItem.-highlight,
-    FileList > ListView > ListItem.-selected { background: $panel; color: $foreground; }
-    FileList > ListView:focus > ListItem.-highlight,
-    FileList > ListView:focus > ListItem.-selected { background: $accent; color: $background; }
-    FileList > ListView:focus > ListItem.-highlight Label,
-    FileList > ListView:focus > ListItem.-selected Label {
-        color: $background; text-style: bold;
-    }
-    FileList > ListView > ListItem.-dir Label { color: $primary; text-style: bold; }
-    FileList > ListView:focus > ListItem.-highlight.-dir Label,
-    FileList > ListView:focus > ListItem.-selected.-dir Label {
-        color: $background; text-style: bold;
-    }
     """
 
     class Chose(Message):
@@ -1877,7 +2725,7 @@ class FileList(Vertical):
     def compose(self) -> ComposeResult:
         yield Static(self.title())
         yield Input(value=self.path, placeholder="type a path, enter to go")
-        yield ListView()
+        yield NavListView()
 
     def on_mount(self) -> None:
         self.reload()
@@ -1916,7 +2764,8 @@ class FileList(Vertical):
 
     def go(self, path: str) -> None:
         self.path = path
-        self.query_one(Input).value = path
+        with contextlib.suppress(NoMatches):
+            self.query_one(Input).value = path
         self.reload()
 
     def up(self) -> None:
@@ -1927,16 +2776,9 @@ class FileList(Vertical):
         item = self.query_one(ListView).highlighted_child
         return item.value if isinstance(item, ValueItem) and item.value else None
 
-    def is_dir(self, name: str) -> bool:
-        """Whether `name` is a directory in the listing already on screen.
-
-        Off the listing, not a fresh stat: `mv` onto an existing directory
-        moves the source inside it rather than renaming — the opposite of
-        what an "overwrite" confirmation promised — and the listing already
-        knows which entries are directories without another round trip.
-        """
-        want = f"{name.rstrip('/')}/"
-        return any(item.value == want for item in self.query_one(ListView).query(ValueItem))
+    async def is_dir(self, name: str) -> bool:
+        """Whether `name` is an existing directory (or symlink to one) in this folder."""
+        raise NotImplementedError
 
     @work(group="listing", exclusive=True)
     async def reload(self) -> None:
@@ -1946,30 +2788,30 @@ class FileList(Vertical):
         with contextlib.suppress(NoMatches):
             self.query_one(Static).update(self.title())
             lv = self.query_one(ListView)
-            lv.clear()
             # A name and nothing else: `ls` on the device is what answered
             # here, and a device is not ours to trust. An entry carrying a
             # slash — or a .. — is a path, and enter, d and n would then work
             # on something the column never showed.
-            listed = [n for ln in out.splitlines() if (n := ln.strip())
-                      and "/" not in n.rstrip("/") and n.rstrip("/") not in (".", "..")]
+            listed = [
+                n for ln in out.split("\n") if (n := ln.rstrip("\r"))
+                and n.strip() and "/" not in n.rstrip("/") and n.rstrip("/") not in (".", "..")
+            ]
             # Directories first, then files: a phone directory has hundreds of
             # entries and the ones worth descending into are what you came for.
             names = sorted(listed, key=lambda n: (not n.endswith("/"), n.lower()))
             if rc != 0 or not names:
-                item = ValueItem("", Text(out.strip() or "empty", "red" if rc else "dim"))
-                item.highlighted = True
-                lv.append(item)
+                items = [ValueItem("", Text(out.strip() or "empty", "red" if rc else "dim"))]
             else:
-                for idx, name in enumerate(names):
-                    item = ValueItem(name, Text(name, "bold" if name.endswith("/") else ""))
-                    if idx == 0:
-                        item.highlighted = True
-                    lv.append(item)
-            # A list with no cursor is a list where the next key does nothing:
-            # clear() drops the index, and a reload happens after every copy,
-            # rename and delete.
-            lv.index = 0
+                shown = names[:FILE_ROWS]
+                items = [
+                    ValueItem(name, Text(name, "bold" if name.endswith("/") else ""))
+                    for name in shown
+                ]
+                if len(names) > FILE_ROWS:
+                    items.append(
+                        ValueItem("", Text(f"… {len(names) - FILE_ROWS} more not shown", "dim"))
+                    )
+            await _replace_list_items(lv, items)
 
     @on(ListView.Selected)
     def entry_selected(self, event: ListView.Selected) -> None:
@@ -1992,29 +2834,39 @@ class HostList(FileList):
     """The machine adb itself runs on."""
 
     def __init__(self, path: str, suffix: str = "") -> None:
-        super().__init__(path)
+        super().__init__(os.path.abspath(os.path.expanduser(path)))
         self.suffix = suffix               # list only files ending in this
 
     def title(self) -> str:
         only = f"  [dim]{escape(self.suffix)} only[/]" if self.suffix else ""
         return f"[b]host[/]{only}"
 
-    async def listing(self) -> tuple[int, str]:
+    def go(self, path: str) -> None:
+        super().go(os.path.abspath(os.path.expanduser(path)))
+
+    def up(self) -> None:
+        self.go(str(Path(self.path).expanduser().resolve().parent))
+
+    @staticmethod
+    def _scan_dir(path: str, suffix: str) -> tuple[int, str]:
         try:
             # As a context manager: an entry that raises part way through
             # otherwise leaves the directory handle open until a collection.
-            with os.scandir(self.path) as entries:
+            with os.scandir(path) as entries:
                 names = []
                 for e in entries:
                     try:
                         is_dir = e.is_dir()
                     except OSError:         # one bad entry (ELOOP, ESTALE, ...)
                         continue            # is not the rest of the directory
-                    if is_dir or e.name.endswith(self.suffix):
+                    if is_dir or e.name.endswith(suffix):
                         names.append(f"{e.name}/" if is_dir else e.name)
         except OSError as exc:             # the directory itself: gone, or not ours to read
             return 1, str(exc)
         return 0, "\n".join(names)
+
+    async def listing(self) -> tuple[int, str]:
+        return await asyncio.to_thread(self._scan_dir, self.path, self.suffix)
 
     async def delete(self, path: str) -> tuple[int, str]:
         try:
@@ -2032,7 +2884,11 @@ class HostList(FileList):
         return 0, f"{path} -> {name}"
 
     async def exists(self, name: str) -> bool:
-        return (Path(self.path) / name.rstrip("/")).exists()
+        p = Path(self.path) / name.rstrip("/")
+        return p.exists() or p.is_symlink()
+
+    async def is_dir(self, name: str) -> bool:
+        return (Path(self.path) / name.rstrip("/")).is_dir()
 
 
 class DeviceList(FileList):
@@ -2050,21 +2906,32 @@ class DeviceList(FileList):
         return (f"[b]{self.panel.kind}[/]  {escape(short_serial(self.panel.serial))}"
                 f"{'  [$success]root[/]' if self.panel.root else '  [$error]no root[/]'}")
 
+    @staticmethod
+    def _safe_path(path: str) -> str:
+        return f"./{path}" if path.startswith("-") else path
+
     async def listing(self) -> tuple[int, str]:
-        return await self.panel.run(f"ls -pA {shlex.quote(self.path)}")
+        return await self.panel.run(f"ls -pA {shlex.quote(self._safe_path(self.path))}")
 
     async def delete(self, path: str) -> tuple[int, str]:
-        rc, out = await self.panel.run(f"rm -f {shlex.quote(path)}")
-        return rc, out.strip() or f"removed {path}"
+        rc, out = await self.panel.run(f"rm -f {shlex.quote(self._safe_path(path))}")
+        return rc, out.strip() or (f"delete failed (exit {rc})" if rc else f"removed {path}")
 
     async def rename(self, path: str, name: str) -> tuple[int, str]:
         dest = f"{path.rstrip('/').rpartition('/')[0]}/{name}"
-        rc, out = await self.panel.run(f"mv {shlex.quote(path)} {shlex.quote(dest)}")
-        return rc, out.strip() or f"{path} -> {name}"
+        rc, out = await self.panel.run(
+            f"mv {shlex.quote(self._safe_path(path))} {shlex.quote(self._safe_path(dest))}"
+        )
+        return rc, out.strip() or (f"rename failed (exit {rc})" if rc else f"{path} -> {name}")
 
     async def exists(self, name: str) -> bool:
-        dest = f"{self.path.rstrip('/')}/{name.rstrip('/')}"
-        rc, _ = await self.panel.run(f"test -e {shlex.quote(dest)}")
+        q = shlex.quote(self._safe_path(self.child(name)))
+        rc, _ = await self.panel.run(f"test -e {q} || test -L {q}")
+        return rc == 0
+
+    async def is_dir(self, name: str) -> bool:
+        q = shlex.quote(self._safe_path(self.child(name)))
+        rc, _ = await self.panel.run(f"test -d {q}")
         return rc == 0
 
 
@@ -2106,6 +2973,7 @@ class FilesScreen(ModalScreen[None]):
         self.panel = panel
         self.host = HostList(panel.local_dir)
         self.device = DeviceList(panel)
+        self._busy = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="box"):
@@ -2118,22 +2986,35 @@ class FilesScreen(ModalScreen[None]):
     def on_mount(self) -> None:
         self.device.query_one(ListView).focus()
 
+    def _still_open(self) -> bool:
+        return self.panel.still_attached and (not self.app.is_running or self.is_attached)
+
     @on(FileList.Moved)
     def moved(self) -> None:
         """Both directions, with the two directories in them.
 
         The keys alone never made it obvious which end was the device.
         """
-        self.query_one("#where", Static).update(
-            f"[b]pull[/] {self.panel.kind} {escape(self.device.path)}"
-            f" [b]→[/] host {escape(self.host.path)}\n"
-            f"[b]push[/] host {escape(self.host.path)}"
-            f" [b]→[/] {self.panel.kind} {escape(self.device.path)}"
-        )
+        with contextlib.suppress(NoMatches):
+            self.query_one("#where", Static).update(
+                f"[b]pull[/] {self.panel.kind} {escape(self.device.path)}"
+                f" [b]→[/] host {escape(self.host.path)}\n"
+                f"[b]push[/] host {escape(self.host.path)}"
+                f" [b]→[/] {self.panel.kind} {escape(self.device.path)}"
+            )
 
     @on(FileList.Chose)
     def chose(self, event: FileList.Chose) -> None:
-        self.transfer("pull" if event.side is self.device else "push", event.path)
+        self._handle_chose(event)
+
+    @work(group="chose", exclusive=True)
+    async def _handle_chose(self, event: FileList.Chose) -> None:
+        if event.side is self.device and await self.device.is_dir(event.path.rsplit("/", 1)[-1]):
+            if self._still_open():
+                self.device.go(event.path)
+            return
+        if self._still_open():
+            self.transfer("pull" if event.side is self.device else "push", event.path)
 
     def focused_side(self) -> FileList | None:
         node: object = self.focused
@@ -2163,9 +3044,11 @@ class FilesScreen(ModalScreen[None]):
 
     def action_pull(self) -> None:
         if picked := self.device.highlighted():
-            self.transfer("pull", self.device.child(picked))
+            target = (f"{self.device.child(picked)}/" if picked.endswith("/")
+                      else self.device.child(picked))
+            self.transfer("pull", target)
 
-    @work(group="edit")
+    @work(group="app_dir", exclusive=True)
     async def action_app_dir(self) -> None:
         """Point the device column at the selected app's own data directory.
 
@@ -2176,7 +3059,10 @@ class FilesScreen(ModalScreen[None]):
         if not self.panel.package:
             self.notify(NO_APP, severity="warning")
             return
-        if where := await self.panel.data_dir():
+        where = await self.panel.data_dir()
+        if not self._still_open():
+            return
+        if where:
             self.device.go(where)
         else:
             self.notify(f"{self.panel.package}: no data directory found on the device",
@@ -2198,30 +3084,44 @@ class FilesScreen(ModalScreen[None]):
 
     @work(group="transfer")
     async def transfer(self, direction: str, target: str) -> None:
-        into = self.device.path if direction == "push" else self.host.path
-        item = target.rstrip("/").rsplit("/", 1)[-1]
-        dest_side = self.device if direction == "push" else self.host
-        dest_name = self.side_name(dest_side)
-        if await dest_side.exists(item):
-            if not await self.app.push_screen_wait(ConfirmScreen(
-                f"overwrite {item} on {dest_name}?", "overwrite", "cancel",
-            )):
-                self.panel.write(
-                    f"[dim]{direction} cancelled — existing {item} on {dest_name} not overwritten"
-                )
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            into = self.device.path if direction == "push" else self.host.path
+            item = target.rstrip("/").rsplit("/", 1)[-1]
+            dest_side = self.device if direction == "push" else self.host
+            dest_name = self.side_name(dest_side)
+            exists = await dest_side.exists(item)
+            if not self._still_open() or dest_side.path != into:
                 return
-        else:
-            if not await self.app.push_screen_wait(ConfirmScreen(
-                f"{direction} {target}",
-                f"copy it to {dest_name} {into}",
-                "cancel",
-            )):
+            if exists:
+                if not await self.app.push_screen_wait(ConfirmScreen(
+                    f"overwrite {item} on {dest_name}?", "overwrite", "cancel",
+                )):
+                    if self._still_open():
+                        self.panel.write(
+                            f"[dim]{direction} cancelled — existing {escape(item)}"
+                            f" on {dest_name} not overwritten"
+                        )
+                    return
+            else:
+                if not await self.app.push_screen_wait(ConfirmScreen(
+                    f"{direction} {target}",
+                    f"copy it to {dest_name} {into}",
+                    "cancel",
+                )):
+                    return
+            if not self._still_open() or dest_side.path != into:
                 return
-        rc, out = await (self.panel.push(target, into) if direction == "push"
-                         else self.panel.pull(target, into))
-        self.report(rc, out)
-        # Whichever side received the file now shows it.
-        dest_side.reload()
+            rc, out = await (self.panel.push(target, into, as_dir=True) if direction == "push"
+                             else self.panel.pull(target, into))
+            self.report(rc, out)
+            # Whichever side received the file now shows it.
+            if self._still_open():
+                dest_side.reload()
+        finally:
+            self._busy = False
 
     def side_name(self, side: FileList) -> str:
         """Which of the two filesystems a path is on, for a question about it."""
@@ -2245,49 +3145,83 @@ class FilesScreen(ModalScreen[None]):
     @work(group="edit")
     async def action_delete(self) -> None:
         """Delete the file the cursor is on, on whichever side has focus."""
-        if not (found := self.file_at_cursor()):
+        if self._busy or not (found := self.file_at_cursor()):
             return
-        side, target = found
-        if not await self.app.push_screen_wait(ConfirmScreen(
-                f"delete {target}", f"delete it from {self.side_name(side)}",
-                "leave it alone")):
-            return
-        rc, out = await side.delete(target)
-        self.report(rc, out)
-        side.reload()
+        self._busy = True
+        try:
+            side, target = found
+            if await side.is_dir(target.rsplit("/", 1)[-1]):
+                self.notify("directories are left alone — this works on files", severity="warning")
+                return
+            if not self._still_open() or not await self.app.push_screen_wait(ConfirmScreen(
+                    f"delete {target}", f"delete it from {self.side_name(side)}",
+                    "leave it alone")):
+                return
+            if not self._still_open():
+                return
+            rc, out = await side.delete(target)
+            self.report(rc, out)
+            if self._still_open():
+                side.reload()
+        finally:
+            self._busy = False
 
     @work(group="edit")
     async def action_rename(self) -> None:
         """Rename the file the cursor is on, in the directory it is already in."""
-        if not (found := self.file_at_cursor()):
+        if self._busy or not (found := self.file_at_cursor()):
             return
-        side, target = found
-        was = target.rsplit("/", 1)[-1]
-        name = await self.app.push_screen_wait(AskScreen(
-            f"rename {target}", was,
-            f"the new name, in the same directory on {self.side_name(side)}"))
-        if not (name := (name or "").strip()) or name == was:
-            return
-        # A name, never a path. Path.rename refuses one on the host side by
-        # raising; `mv` on the device would have taken it and moved the file
-        # somewhere else entirely, which is not what the question asked.
-        if "/" in name:
-            self.notify("a name, not a path: this renames in place", severity="warning")
-            return
-        if side.is_dir(name):
-            self.notify(f"{name} is a directory here — rename would move the file"
-                        " inside it, not overwrite it", severity="warning")
-            return
-        if await side.exists(name) and not await self.app.push_screen_wait(ConfirmScreen(
-            f"overwrite {name} on {self.side_name(side)}?", "overwrite", "cancel",
-        )):
-            self.panel.write(
-                f"[dim]rename cancelled — existing {name} on {self.side_name(side)} not overwritten"
-            )
-            return
-        rc, out = await side.rename(target, name)
-        self.report(rc, out)
-        side.reload()
+        self._busy = True
+        try:
+            side, target = found
+            parent = side.path
+            was = target.rsplit("/", 1)[-1]
+            if await side.is_dir(was):
+                self.notify("directories are left alone — this works on files", severity="warning")
+                return
+            if not self._still_open() or side.path != parent:
+                return
+            name = await self.app.push_screen_wait(AskScreen(
+                f"rename {target}", was,
+                f"the new name, in the same directory on {self.side_name(side)}"))
+            if (
+                not self._still_open()
+                or side.path != parent
+                or not (name := (name or "").strip())
+                or name == was
+            ):
+                return
+            # A name, never a path. Path.rename refuses one on the host side by
+            # raising; `mv` on the device would have taken it and moved the file
+            # somewhere else entirely, which is not what the question asked.
+            if "/" in name or name in (".", ".."):
+                self.notify("a name, not a path: this renames in place", severity="warning")
+                return
+            if await side.is_dir(name):
+                self.notify(f"{name} is a directory here — rename would move the file"
+                            " inside it, not overwrite it", severity="warning")
+                return
+            if side.path != parent:
+                return
+            exists = await side.exists(name)
+            if not self._still_open() or side.path != parent:
+                return
+            if exists and not await self.app.push_screen_wait(ConfirmScreen(
+                f"overwrite {name} on {self.side_name(side)}?", "overwrite", "cancel",
+            )):
+                self.panel.write(
+                    f"[dim]rename cancelled — existing {escape(name)}"
+                    f" on {self.side_name(side)} not overwritten"
+                )
+                return
+            if not self._still_open() or side.path != parent:
+                return
+            rc, out = await side.rename(target, name)
+            self.report(rc, out)
+            if self._still_open():
+                side.reload()
+        finally:
+            self._busy = False
 
     def report(self, rc: int, out: str) -> None:
         if rc == 0:
@@ -2342,6 +3276,9 @@ class ScriptScreen(ModalScreen[str | None]):
         return self.pick_dir if action == "here" else True
 
     def action_here(self) -> None:
+        if not Path(self.side.path).expanduser().is_dir():
+            self.notify("not a directory", severity="warning")
+            return
         self.dismiss(self.side.path)
 
     def action_up(self) -> None:
@@ -2368,14 +3305,16 @@ def parse_codeshare(page: str) -> tuple[list[Script], int]:
     entry missing a field swallow the next entry's.
     """
     scripts = []
-    for block in page.split("<article>")[1:]:
+    for raw in page.split("<article>")[1:]:
+        block = raw.partition("</article>")[0]
         # The slug comes from the URL, never from the heading: the display
         # title has spaces and capitals, and --codeshare would not find it.
         # Word characters, dots and dashes only — this is a page off the
         # internet, and the slug goes into an argument list: anything with a
         # space in it would arrive at frida as two arguments, of which the
         # second was never ours.
-        if not (m := re.search(r'href="[^"]*?/@([\w.-]+)/([\w.-]+)/?"', block)):
+        pat = r'href="[^"]*?/@([A-Za-z0-9_][A-Za-z0-9_.-]*)/([A-Za-z0-9_][A-Za-z0-9_.-]*)/?"'
+        if not (m := re.search(pat, block)) or ".." in m.group(1) or ".." in m.group(2):
             continue
         title = re.search(r"<h2>.*?>([^<]*)</a>", block, re.DOTALL)
         likes = re.search(r"thumbs-o-up[^>]*></i>\s*([^<|]+)", block)
@@ -2386,7 +3325,7 @@ def parse_codeshare(page: str) -> tuple[list[Script], int]:
             likes.group(1).strip() if likes else "?",
             " ".join(unescape(about.group(1)).split()) if about else "",
         ))
-    pages = max((int(n) for n in re.findall(r"\?page=(\d+)", page)), default=1)
+    pages = max([1, *(int(n) for n in re.findall(r'href="[^"]*?\?page=(\d+)"', page))])
     return scripts, pages
 
 
@@ -2408,9 +3347,8 @@ class CodeshareScreen(ModalScreen[str | None]):
     ]
     CSS = modal_css("CodeshareScreen", 110, 33) + """
     CodeshareScreen ListView {
-        height: 1fr; max-height: 100%; scrollbar-size: 0 0; overflow-y: hidden;
+        height: 1fr; max-height: 100%; scrollbar-size: 0 0; overflow-y: auto;
     }
-    CodeshareScreen #box { height: 33; max-height: 33; }
     """
 
     def __init__(self, needle: str = "") -> None:
@@ -2427,7 +3365,7 @@ class CodeshareScreen(ModalScreen[str | None]):
         with Vertical(id="box"):
             yield Static(id="where")
             yield Input(value=self.needle, placeholder="search codeshare…", id="needle")
-            yield ListView(id="hits")
+            yield NavListView(id="hits")
             yield Static("[dim]enter pick · type + enter search · → next page · ← back"
                          " · r reload · esc cancel[/]")
 
@@ -2453,24 +3391,42 @@ class CodeshareScreen(ModalScreen[str | None]):
             window = scripts[(self.page - 1) * CODESHARE_PAGE:self.page * CODESHARE_PAGE]
         else:
             self.pages = self.site_pages
+            self.page = min(self.page, self.pages)
             window = scripts
-        self.query_one("#where", Static).update(
-            f"[b]{escape(self.label())}[/]  ·  page {self.page}/{self.pages}"
-            f"  ·  {len(scripts)} scripts"
+        with contextlib.suppress(NoMatches):
+            self.query_one("#where", Static).update(
+                f"[b]{escape(self.label())}[/]  ·  page {self.page}/{self.pages}"
+                f"  ·  {len(scripts)} scripts"
+            )
+            lv = self.query_one("#hits", ListView)
+            entries = window or [Script("", "nothing here", "", "")]
+            items: list[ValueItem] = []
+            for s in entries:
+                about_line = s.about.splitlines()[0][:95] if s.about else ""
+                items.append(ValueItem(s.slug, Text.assemble(
+                    (s.slug or s.title, "bold"), (f"  ♥{s.likes}" if s.likes else ""),
+                    ("\n  " + about_line, "dim") if about_line else "",
+                )))
+            await _replace_list_items(lv, items)
+
+    async def _fetch_html(self, url: str) -> str | None:
+        with contextlib.suppress(NoMatches):
+            self.query_one("#where", Static).update(f"[dim]fetching {escape(self.label())}…[/]")
+        rc, out = await sh(
+            "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+            "--max-redirs", "5", "--max-filesize", "5242880", "--", url, timeout=30,
         )
-        lv = self.query_one("#hits", ListView)
-        lv.clear()
-        entries = window or [Script("", "nothing here", "", "")]
-        for idx, s in enumerate(entries):
-            about_line = s.about.splitlines()[0][:95] if s.about else ""
-            item = ValueItem(s.slug, Text.assemble(
-                (s.slug or s.title, "bold"), (f"  ♥{s.likes}" if s.likes else ""),
-                ("\n  " + about_line, "dim") if about_line else "",
-            ))
-            if idx == 0:
-                item.highlighted = True
-            lv.append(item)
-        lv.index = 0
+        if rc != 0:
+            with contextlib.suppress(NoMatches):
+                await _replace_list_items(
+                    self.query_one("#hits", ListView),
+                    [ValueItem("", Text(out.strip()[:200] or "fetch failed", "red"))],
+                )
+                self.query_one("#where", Static).update(
+                    f"[red]codeshare unreachable[/]  [dim]{escape(url)}[/]"
+                )
+            return None
+        return out
 
     async def fetch(self) -> list[Script] | None:
         """Scripts for the current query and page, or None if the fetch failed.
@@ -2482,40 +3438,27 @@ class CodeshareScreen(ModalScreen[str | None]):
         """
         if self.needle and self.found_for == self.needle:
             return self.found
-        where = self.query_one("#where", Static)
-        where.update(f"[dim]fetching {escape(self.label())}…[/]")
         if self.needle:
-            url = f"{CODESHARE}/search/?query={quote(self.needle)}"
-            rc, out = await sh("curl", "-fsSL", url, timeout=30)
-            if rc != 0:
-                lv = self.query_one("#hits", ListView)
-                lv.clear()
-                item = ValueItem("", Text(out.strip()[:200] or "fetch failed", "red"))
-                item.highlighted = True
-                lv.append(item)
-                where.update(f"[red]codeshare unreachable[/]  [dim]{escape(url)}[/]")
+            url = f"{CODESHARE}/search/?query={quote(self.needle, safe='')}"
+            if (out := await self._fetch_html(url)) is None:
                 return None
-            scripts, site_pages = parse_codeshare(out)
+            scripts, _ = parse_codeshare(out)
             self.found, self.found_for = scripts, self.needle
             return scripts
 
         if self.page not in self.browse_pages and self.page <= self.site_pages:
-            url = f"{CODESHARE}/browse?page={self.page}"
-            rc, out = await sh("curl", "-fsSL", url, timeout=30)
-            if rc != 0:
-                lv = self.query_one("#hits", ListView)
-                lv.clear()
-                item = ValueItem("", Text(out.strip()[:200] or "fetch failed", "red"))
-                item.highlighted = True
-                lv.append(item)
-                where.update(f"[red]codeshare unreachable[/]  [dim]{escape(url)}[/]")
+            if (out := await self._fetch_html(f"{CODESHARE}/browse?page={self.page}")) is None:
                 return None
             scripts, site_pages = parse_codeshare(out)
+            fresh = not self.browse_pages
+            if scripts:
+                site_pages = max(site_pages, self.page)
+            self.site_pages = site_pages if fresh else max(site_pages, self.site_pages)
+            if not scripts and self.page > self.site_pages:
+                self.page = self.site_pages
+                return await self.fetch()
             self.browse_pages[self.page] = scripts
-            self.site_pages = max(site_pages, self.site_pages)
-        page_scripts = self.browse_pages.get(self.page, [])
-        self.found = page_scripts
-        return page_scripts
+        return self.browse_pages.get(self.page, [])
 
     def label(self) -> str:
         return f"search {self.needle}" if self.needle else "browse"
@@ -2538,6 +3481,7 @@ class CodeshareScreen(ModalScreen[str | None]):
     def action_reload(self) -> None:
         self.found_for = None            # force the download again
         self.browse_pages.clear()
+        self.site_pages = max(self.site_pages, self.page)
         self.load()
 
     def action_close(self) -> None:
@@ -2569,33 +3513,10 @@ def highlight_strip(strip: Strip, start_col: int, end_col: int) -> Strip:
     return Strip.join(parts)
 
 
-class LogPane(RichLog):
+class LogPane(RichLog, _SelectMixin):
     """Device output log with native text selection and copy-on-select."""
 
     allow_select = False
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.selection_start: tuple[int, int] | None = None
-        self.selection_end: tuple[int, int] | None = None
-        self._selecting = False
-
-    @property
-    def has_selection(self) -> bool:
-        return (
-            self.selection_start is not None
-            and self.selection_end is not None
-            and self.selection_start != self.selection_end
-        )
-
-    @property
-    def selection_bounds(self) -> tuple[int, int, int, int] | None:
-        if not self.has_selection or not self.selection_start or not self.selection_end:
-            return None
-        p1, p2 = self.selection_start, self.selection_end
-        if (p1[1], p1[0]) <= (p2[1], p2[0]):
-            return p1[0], p1[1], p2[0], p2[1]
-        return p2[0], p2[1], p1[0], p1[1]
 
     def render_line(self, y: int) -> Strip:
         strip = super().render_line(y)
@@ -2605,12 +3526,13 @@ class LogPane(RichLog):
         line_idx = self.scroll_offset.y + y
         if line_idx < y0 or line_idx > y1:
             return strip
+        sx = self.scroll_offset.x
         if y0 == y1:
-            return highlight_strip(strip, x0, x1)
+            return highlight_strip(strip, x0 - sx, x1 - sx)
         if line_idx == y0:
-            return highlight_strip(strip, x0, strip.cell_length)
+            return highlight_strip(strip, x0 - sx, strip.cell_length)
         if line_idx == y1:
-            return highlight_strip(strip, 0, x1)
+            return highlight_strip(strip, 0, x1 - sx)
         return highlight_strip(strip, 0, strip.cell_length)
 
     def get_selected_text(self) -> str:
@@ -2622,29 +3544,37 @@ class LogPane(RichLog):
         y0 = max(0, y0)
         if y1 >= len(self.lines):
             y1 = len(self.lines) - 1
-            x1 = len(self.lines[y1].text)
+            x1 = self.lines[y1].cell_length
         extracted: list[str] = []
         for y in range(y0, y1 + 1):
-            line_str = self.lines[y].text.rstrip()
+            strip = self.lines[y]
             if y0 == y1:
-                extracted.append(line_str[x0:x1])
+                extracted.append(strip.crop(x0, x1).text.rstrip())
             elif y == y0:
-                extracted.append(line_str[x0:])
+                extracted.append(strip.crop(x0).text.rstrip())
             elif y == y1:
-                extracted.append(line_str[:x1])
+                extracted.append(strip.crop(0, x1).text.rstrip())
             else:
-                extracted.append(line_str)
+                extracted.append(strip.text.rstrip())
         return "\n".join(extracted).strip("\n")
 
-    def clear_selection(self) -> None:
-        if self._selecting:
-            with contextlib.suppress(Exception):
-                self.release_mouse()
-            self._selecting = False
-        if self.selection_start is not None or self.selection_end is not None:
-            self.selection_start = None
-            self.selection_end = None
-            self.refresh()
+    def write(self, *args: Any, **kwargs: Any) -> Any:
+        before = getattr(self, "_start_line", 0)
+        res = super().write(*args, **kwargs)
+        if (
+            (dropped := getattr(self, "_start_line", 0) - before) > 0
+            and self.selection_start is not None
+            and self.selection_end is not None
+        ):
+            (sx, sy), (ex, ey) = self.selection_start, self.selection_end
+            sy -= dropped
+            ey -= dropped
+            if max(sy, ey) < 0:
+                self.clear_selection()
+            else:
+                self.selection_start = (sx, sy) if sy >= 0 else (0, 0)
+                self.selection_end = (ex, ey) if ey >= 0 else (0, 0)
+        return res
 
     def clear(self) -> LogPane:
         self.clear_selection()
@@ -2655,7 +3585,10 @@ class LogPane(RichLog):
         adj_x = event.x - self.content_offset.x
         adj_y = event.y - self.content_offset.y
         h = max(1, self.scrollable_content_region.height)
-        return max(0, adj_x), self.scroll_offset.y + max(0, min(adj_y, h - 1))
+        return (
+            self.scroll_offset.x + max(0, adj_x),
+            self.scroll_offset.y + max(0, min(adj_y, h - 1)),
+        )
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button != 1:
@@ -2664,13 +3597,7 @@ class LogPane(RichLog):
         h = max(1, self.scrollable_content_region.height)
         if adj_y < 0 or adj_y >= h:
             return
-        with contextlib.suppress(Exception):
-            self.capture_mouse()
-        self._selecting = True
-        cell = self._mouse_cell(event)
-        self.selection_start = cell
-        self.selection_end = cell
-        self.refresh()
+        self._begin_mouse_select(self._mouse_cell(event))
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         if not self._selecting:
@@ -2678,32 +3605,20 @@ class LogPane(RichLog):
         adj_y = event.y - self.content_offset.y
         h = max(1, self.scrollable_content_region.height)
         if adj_y < 0:
-            self.scroll_relative(y=-max(1, -adj_y), animate=False)
+            self.scroll_relative(y=-max(1, -adj_y), animate=False, immediate=True)
         elif adj_y >= h:
-            self.scroll_relative(y=max(1, adj_y - h + 1), animate=False)
+            self.scroll_relative(y=max(1, adj_y - h + 1), animate=False, immediate=True)
         self.selection_end = self._mouse_cell(event)
         self.refresh()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
         if not self._selecting:
             return
-        with contextlib.suppress(Exception):
-            self.release_mouse()
-        self._selecting = False
-        self.selection_end = self._mouse_cell(event)
-        if self.selection_start != self.selection_end:
-            text = self.get_selected_text()
-            if text:
-                self.app.copy_to_clipboard(text)
-                self.app.notify(f"copied selection ({len(text)} chars)")
-        else:
-            self.selection_start = None
-            self.selection_end = None
-        self.refresh()
+        self._finish_mouse_select(self._mouse_cell(event))
 
     def _scroll_select(self, event: events.MouseEvent, step: int) -> None:
         if self._selecting:
-            self.scroll_relative(y=step, animate=False)
+            self.scroll_relative(y=step, animate=False, immediate=True)
             _, y = self._mouse_cell(event)
             self.selection_end = (self.selection_end[0] if self.selection_end else 0, y)
             self.refresh()
@@ -2721,6 +3636,233 @@ class LogPane(RichLog):
             self.clear_selection()
             event.stop()
             event.prevent_default()
+
+
+class StreamPane(Vertical):
+    """A tabbed device log stream (logcat / ios syslog) with live keyword filtering."""
+
+    can_focus = False
+
+    def __init__(
+        self,
+        panel: DevicePanel,
+        stream_name: str,
+        label: str = "",
+        filter_text: str = "",
+        pane_id: str | None = None,
+    ) -> None:
+        super().__init__(id=pane_id or f"stream-{panel.uid}")
+        self.panel = panel
+        self.stream_name = stream_name
+        self.label = label or stream_name
+        self.filter_text = filter_text.strip()
+        self.starting = False
+        self.exited: int | None = None
+        self._open = True
+        self._resizing = False
+        self._raw: deque[str] = deque(maxlen=2000)
+        self._matched: deque[bool] = deque(maxlen=2000)
+        self._shown: int = 0
+        self._filter_timer: Timer | None = None
+        hist = getattr(panel.mob, "filter_history", None)
+        self._history: list[str] | None = hist
+        self._history_idx = len(hist) if hist is not None else 0
+        self._draft: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._open
+
+    @property
+    def tab_name(self) -> str:
+        return self.stream_name
+
+    @property
+    def log_view(self) -> LogPane:
+        return self.query_one(".stream-log", LogPane)
+
+    @property
+    def filter_input(self) -> Input:
+        return self.query_one(".stream-filter-input", Input)
+
+    def compose(self) -> ComposeResult:
+        self.border_title = f" {escape(self.label)} "
+        with Horizontal(classes="stream-filter-bar"):
+            yield Static("[dim]/[/]", classes="stream-filter-icon")
+            yield Input(
+                value=self.filter_text,
+                placeholder="filter log… (enter/esc done)",
+                classes="stream-filter-input",
+            )
+            yield Static("", classes="stream-filter-count")
+        yield LogPane(markup=False, wrap=True, max_lines=2000, classes="stream-log")
+
+    def on_mount(self) -> None:
+        self._rebuild_view()
+        self._update_border_subtitle()
+        if self.panel.active_pane is self and self._open:
+            with contextlib.suppress(NoMatches):
+                self.log_view.focus()
+
+    def _live_count(self) -> int:
+        return len(self.panel._live_panes()) if hasattr(self.panel, "_live_panes") else 1
+
+    def _update_border_subtitle(self) -> None:
+        hint = "f6/f7: switch" if self._live_count() > 1 else ""
+        if self.exited is not None:
+            parts = ["ended · × close"]
+        else:
+            parts = ["/: filter · k: clear"]
+        if hint:
+            parts.append(hint)
+        self.border_subtitle = f" [dim]{' · '.join(parts)}[/] "
+
+    def _update_filter_ui(self) -> None:
+        total = len(self._raw)
+        if self.filter_text:
+            msg = f"[cyan]{self._shown}/{total}[/]"
+        else:
+            msg = f"[dim]{total}[/]" if total else ""
+        with contextlib.suppress(NoMatches):
+            self.query_one(".stream-filter-count", Static).update(msg)
+
+    def append_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        if self._raw.maxlen and len(lines) >= self._raw.maxlen:
+            self._raw.extend(lines[-self._raw.maxlen:])
+            if self._filter_timer is None:
+                self._rebuild_view()
+            return
+        self._raw.extend(lines)
+        if self._filter_timer is not None:
+            return
+        kw = self.filter_text.lower()
+        matched: list[str] = []
+        for ln in lines:
+            hit = not kw or kw in ln.lower()
+            if len(self._matched) == self._matched.maxlen and self._matched[0]:
+                self._shown -= 1
+            self._matched.append(hit)
+            if hit:
+                self._shown += 1
+                matched.append(ln)
+        if matched:
+            with contextlib.suppress(NoMatches):
+                self.log_view.write(format_log_lines(matched, self.filter_text))
+        self._update_filter_ui()
+
+    def _rebuild_view(self) -> None:
+        self._filter_timer = None
+        kw = self.filter_text.lower()
+        self._matched.clear()
+        self._shown = 0
+        matched: list[str] = []
+        for ln in self._raw:
+            hit = not kw or kw in ln.lower()
+            self._matched.append(hit)
+            if hit:
+                self._shown += 1
+                matched.append(ln)
+        with contextlib.suppress(NoMatches):
+            lv = self.log_view
+            lv.clear()
+            if matched:
+                lv.write(format_log_lines(matched, self.filter_text))
+        self._update_filter_ui()
+
+    def focus_filter(self) -> None:
+        if self._history is not None:
+            self._history_idx = len(self._history)
+        self._draft = None
+        with contextlib.suppress(NoMatches):
+            inp = self.filter_input
+            inp.focus()
+            inp.action_end()
+
+    def _stop_filter_timer(self) -> None:
+        if self._filter_timer is not None:
+            self._filter_timer.stop()
+            self._filter_timer = None
+
+    def clear(self) -> None:
+        self._stop_filter_timer()
+        self._raw.clear()
+        self._matched.clear()
+        self._shown = 0
+        with contextlib.suppress(NoMatches):
+            self.log_view.clear()
+        self._update_filter_ui()
+
+    def mark_ended(self, code: int = 0) -> None:
+        self.exited = code
+        self._update_border_subtitle()
+        self.panel._sync_tabs()
+
+    def stop(self, *, sync: bool = True) -> None:
+        if not self._open:
+            return
+        self._open = False
+        self._stop_filter_timer()
+        self.panel.stop_stream(self.stream_name)
+        _clear_pane_resize(self)
+        self.panel._pane_closed(self)
+
+    @on(Input.Changed, ".stream-filter-input")
+    def _filter_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self._stop_filter_timer()
+        self.filter_text = event.value.strip()
+        self.panel.log_filter = self.filter_text
+        if len(self._raw) >= 200 and self.is_attached and self.app.is_running:
+            self._filter_timer = self.set_timer(0.15, self._rebuild_view)
+        else:
+            self._rebuild_view()
+
+    @on(Input.Submitted, ".stream-filter-input")
+    def _filter_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if self._filter_timer is not None:
+            self._stop_filter_timer()
+            self._rebuild_view()
+        clean = event.value.strip()
+        push_history(self._history, clean)
+        if self._history is not None:
+            self._history_idx = len(self._history)
+        self._draft = None
+        with contextlib.suppress(NoMatches):
+            self.log_view.focus()
+
+    def on_leave(self) -> None:
+        if not self._resizing:
+            self.set_class(False, "-hover-divider")
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 1:
+            _begin_pane_resize(self, event)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if not _move_pane_resize(self, event):
+            self.set_class(_pane_on_divider(self, event), "-hover-divider")
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        _end_pane_resize(self, event)
+
+    def on_key(self, event: events.Key) -> None:
+        with contextlib.suppress(NoMatches):
+            inp = self.filter_input
+            if self.screen.focused is inp:
+                if event.key == "escape":
+                    self.log_view.focus()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key in ("up", "down"):
+                    self._history_idx, self._draft = step_input_history(
+                        inp, self._history, self._history_idx, self._draft,
+                        -1 if event.key == "up" else 1,
+                    )
+                    event.stop()
+                    event.prevent_default()
 
 
 class DevicePanel(Vertical):
@@ -2771,7 +3913,10 @@ class DevicePanel(Vertical):
         self.packages: list[str] = []
         self.root = False
         self.mirror: subprocess.Popen | None = None
-        self._mirror_log: Any = None
+        self._mirror_err: deque[str] = deque(maxlen=4)
+        self._mirror_drainer: threading.Thread | None = None
+        self._mirror_starting = False
+        self._log_busy = False
         self.streams: dict[str, asyncio.subprocess.Process] = {}
         # A line filter for the log stream, where narrowing it to one process
         # is this side's job rather than the tool's: see IosPanel.log_command.
@@ -2785,6 +3930,14 @@ class DevicePanel(Vertical):
         # first is left running with nothing holding it — the trap
         # TerminalPane.starting covers on the other side of the panel.
         self.starting: set[str] = set()
+        self._panes: list[TerminalPane | StreamPane] = []
+        self._active_pane: TerminalPane | StreamPane | None = None
+        self.stream_panes: dict[str, StreamPane] = {}
+        self._pane_seq: int = 0
+        self._split: tuple[int, int] | None = None
+        self._shutting_down = False
+        self._frida_lock = asyncio.Lock()
+        self._last_download_err: str | None = None
 
     def compose(self) -> ComposeResult:
         # The serial and what the device is live in the panel's own border, so
@@ -2798,27 +3951,222 @@ class DevicePanel(Vertical):
         # markup=False on purpose: everything is written as a Text object, so a
         # subprocess line containing "[/]" cannot be parsed as markup and crash.
         yield LogPane(id=f"log-{self.uid}", markup=False, wrap=True, max_lines=2000)
-        yield TerminalPane(self)
+        base = TerminalPane(self)
+        self._panes = [base]
+        self._active_pane = base
+        yield base
+        yield HorizontalScroll(id=f"tabs-{self.uid}", classes="tool-tabs")
 
     @property
     def uid(self) -> str:
         """Widget-id-safe form of the serial."""
-        return re.sub(r"\W", "_", self.serial)
+        return re.sub(r"[^A-Za-z0-9_-]", "_", self.serial)
 
     @property
     def term(self) -> TerminalPane:
+        if isinstance(self._active_pane, TerminalPane):
+            return self._active_pane
+        for p in self._panes:
+            if isinstance(p, TerminalPane):
+                return p
         return self.query_one(TerminalPane)
 
+    @property
+    def panes(self) -> list[TerminalPane | StreamPane]:
+        if self._panes:
+            return list(self._panes)
+        with contextlib.suppress(NoMatches):
+            return [self.query_one(TerminalPane)]
+        return []
+
+    @property
+    def active_pane(self) -> TerminalPane | StreamPane | None:
+        return self._active_pane
+
+    def active_stream_pane(self) -> StreamPane | None:
+        if isinstance(self._active_pane, StreamPane) and self._active_pane.running:
+            return self._active_pane
+        for p in self._panes:
+            if isinstance(p, StreamPane) and p.running:
+                return p
+        return None
+
+    def _live_panes(self) -> list[TerminalPane | StreamPane]:
+        return [p for p in self._panes if p.running or p.starting]
+
+    def _main_log(self) -> LogPane | None:
+        with contextlib.suppress(NoMatches):
+            return self.query_one(f"#log-{self.uid}", LogPane)
+        return None
+
+    def _refresh_app_bindings(self) -> None:
+        with contextlib.suppress(AttributeError):
+            self.mob.refresh_bindings()
+
+    def _apply_split(self, log_h: int, term_h: int) -> None:
+        self._split = (log_h, term_h)
+        if (log_pane := self._main_log()) is not None:
+            log_pane.styles.height = f"{log_h}fr"
+        if self._active_pane is not None:
+            self._active_pane.styles.height = f"{term_h}fr"
+
+    def _reset_split(self) -> None:
+        self._split = None
+        if (log_pane := self._main_log()) is not None:
+            log_pane.styles.height = None
+        for p in self._panes:
+            p.styles.height = None
+
+    def _resize_pane_to(self, pane: TerminalPane | StreamPane, screen_y: int) -> None:
+        if (log_pane := self._main_log()) is None:
+            return
+        total_h = log_pane.region.height + pane.region.height
+        if total_h <= 2:
+            return
+        min_log = min(3, max(1, total_h // 3))
+        min_term = min(6, max(2, total_h - min_log))
+        max_term = max(min_term, total_h - min_log)
+        pane_h = max(min_term, min(pane.region.bottom - screen_y, max_term))
+        log_h = max(1, total_h - pane_h)
+        self._apply_split(log_h, pane_h)
+
+    def _sync_tabs(self) -> None:
+        with contextlib.suppress(NoMatches):
+            bar = self.query_one(f"#tabs-{self.uid}", HorizontalScroll)
+            live = self._live_panes()
+            existing = list(bar.query(ToolTab))
+            if existing and [t.pane for t in existing] == live:
+                for idx, tab in enumerate(existing, 1):
+                    tab.sync(idx, tab.pane is self._active_pane)
+                return
+            bar.remove_children()
+            if live:
+                bar.mount(*[
+                    ToolTab(self, pane, idx, pane is self._active_pane)
+                    for idx, pane in enumerate(live, 1)
+                ])
+
+    def select_pane(self, pane: TerminalPane | StreamPane) -> None:
+        if pane not in self._panes:
+            return
+        self._active_pane = pane
+        for p in self._panes:
+            active = p is pane
+            p.set_class(not active, "-inactive")
+            if not active:
+                _clear_pane_resize(p)
+                p.styles.height = None
+                if isinstance(p, TerminalPane):
+                    p.clear_selection()
+                else:
+                    with contextlib.suppress(NoMatches):
+                        p.log_view.clear_selection()
+        if self._split is not None:
+            self._apply_split(*self._split)
+        else:
+            pane.styles.height = None
+        self._sync_tabs()
+        pane._update_border_subtitle()
+        self._refresh_app_bindings()
+        if pane.is_attached and pane.running:
+            if isinstance(pane, StreamPane):
+                with contextlib.suppress(NoMatches):
+                    pane.log_view.focus()
+            else:
+                pane.focus()
+
+    def cycle_pane(self, delta: int) -> None:
+        live = self._live_panes()
+        if len(live) <= 1:
+            return
+        idx = live.index(self._active_pane) if self._active_pane in live else 0
+        self.select_pane(live[(idx + delta) % len(live)])
+
+    def _pane_started(self, pane: TerminalPane | StreamPane) -> None:
+        if pane not in self._panes:
+            self._panes.append(pane)
+        if not self.has_class("running"):
+            self._reset_split()
+            self.set_class(True, "running")
+        self.select_pane(pane)
+
+    def _pane_closed(self, pane: TerminalPane | StreamPane) -> None:
+        live = [p for p in self._panes if p is not pane and (p.running or p.starting)]
+        remove_pane = (
+            isinstance(pane, StreamPane)
+            or any(p is not pane and isinstance(p, TerminalPane) for p in self._panes)
+        )
+        if live:
+            idx = self._panes.index(pane) if pane in self._panes else 0
+            if remove_pane:
+                if pane in self._panes:
+                    self._panes.remove(pane)
+                if pane.is_attached:
+                    pane.remove()
+            next_pane = (
+                live[min(idx, len(live) - 1)]
+                if self._active_pane is pane or self._active_pane not in live
+                else self._active_pane
+            )
+            assert next_pane is not None
+            self.select_pane(next_pane)
+            return
+        keep = next((p for p in self._panes if isinstance(p, TerminalPane)), None)
+        for p in list(self._panes):
+            if p is not keep:
+                if isinstance(p, TerminalPane):
+                    p._close_fd()
+                if p.is_attached:
+                    p.remove()
+        self._panes = [keep] if keep is not None else []
+        self._active_pane = keep
+        if keep is not None:
+            keep.set_class(False, "-inactive")
+        self._reset_split()
+        self.set_class(False, "running")
+        self._sync_tabs()
+        self._refresh_app_bindings()
+        if self.is_attached:
+            self.focus()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("f6", "f7") and len(self._live_panes()) > 1:
+            self.cycle_pane(-1 if event.key == "f6" else 1)
+            event.stop()
+            event.prevent_default()
+
+    @property
+    def still_attached(self) -> bool:
+        return not self._shutting_down and (
+            not getattr(self.mob, "is_running", False) or self.is_attached
+        )
+
     def start_tool(self, argv: list[str], label: str = "") -> None:
-        """Start a tool in this panel's pane, if the panel is still there.
+        """Start a tool in this panel's pane, opening a new tab if one is running.
 
         Every caller gets here after a modal or a device round trip, and the
         cable can come out in between — which takes the panel and the pane
         inside it with it. NoMatches: there is nothing left to look up, and
         nowhere left to say so either.
         """
+        if self._shutting_down:
+            return
         with contextlib.suppress(NoMatches):
-            self.term.start(argv, label)
+            idle = next(
+                (p for p in self._panes
+                 if isinstance(p, TerminalPane) and not p.running and not p.starting),
+                None,
+            )
+            if idle is not None:
+                self._panes.remove(idle)
+                self._panes.append(idle)
+                idle.start(argv, label)
+                return
+            self._pane_seq += 1
+            pane = TerminalPane(self, pane_id=f"term-{self.uid}-{self._pane_seq}")
+            self.mount(pane, before=self.query_one(f"#tabs-{self.uid}"))
+            self._panes.append(pane)
+            pane.start(argv, label)
 
     def write(self, markup: str) -> None:
         """Log one of our own messages, with markup."""
@@ -2902,26 +4250,6 @@ class DevicePanel(Vertical):
         with contextlib.suppress(NoMatches):
             self.query_one(f"#log-{self.uid}", RichLog).write(text)
 
-    def _flush(self, buffer: list[str]) -> None:
-        if buffer:
-            lines, buffer[:] = list(buffer), []
-            if self.log_filter:
-                text = Text()
-                kw = self.log_filter.lower()
-                for i, line in enumerate(lines):
-                    if i > 0:
-                        text.append("\n")
-                    lower_line = line.lower()
-                    pos = 0
-                    while (idx := lower_line.find(kw, pos)) != -1:
-                        text.append(line[pos:idx])
-                        text.append(line[idx:idx + len(kw)], style="bold black on yellow")
-                        pos = idx + len(kw)
-                    text.append(line[pos:])
-                self.emit(text)
-            else:
-                self.emit(Text("\n".join(lines)))
-
     # ------------------------------------------------------------ per family
 
     async def run(self, script: str, timeout: float = 15, root: bool = True) -> tuple[int, str]:
@@ -2945,7 +4273,9 @@ class DevicePanel(Vertical):
         """
         raise NotImplementedError
 
-    async def push(self, local: str, remote: str) -> tuple[int, str]:
+    async def push(
+        self, local: str, remote: str, *, as_dir: bool = False,
+    ) -> tuple[int, str]:
         """Copy host -> device, through root where the plain copy is refused.
 
         Neither adb push nor scp is root even where the shell is, and the app's
@@ -2958,37 +4288,63 @@ class DevicePanel(Vertical):
         """
         rc, out = await self.copy_in(local, remote)
         if rc != 0 and self.can_stage:
-            return await self.push_as_root(local, remote)
-        if rc != 0 and not self.can_stage:
-            parent = remote.rsplit("/", 1)[0]
-            if parent:
-                await self.run(f"mkdir -p {shlex.quote(parent)}")
+            return await self.push_as_root(local, remote, as_dir=as_dir)
+        if rc != 0 and not self.can_stage and (
+            not_there(out) or "does not exist" in out.lower()
+        ):
+            target_dir = remote.rstrip("/") if as_dir else remote.rpartition("/")[0]
+            if target_dir:
+                await self.run(f"mkdir -p -- {shlex.quote(target_dir)}", root=False)
                 return await self.copy_in(local, remote)
         return rc, out
 
-    async def push_as_root(self, local: str, remote: str) -> tuple[int, str]:
+    async def push_as_root(
+        self, local: str, remote: str, *, as_dir: bool = False,
+    ) -> tuple[int, str]:
         """Land the file where the login user can write, then move it as root."""
         name = Path(local).name
-        if name.lower() in {"library", "documents", "media", "containers", "downloads"}:
-            staged = f"{self.staging_dir}/.moabile-{os.getpid()}-{name}"
-            r = remote.rstrip("/")
-            dest = remote if r.endswith(f"/{name}") else f"{r}/{name}"
-        else:
-            staged = f"{self.staging_dir}/{name}"
-            dest = remote
-        rc, out = await self.copy_in(local, staged)
-        if rc != 0:
-            return rc, out
-        parent = dest.rsplit("/", 1)[0]
-        if parent:
-            await self.run(f"mkdir -p {shlex.quote(parent)}")
-        rc, out = await self.run(f"mv {shlex.quote(staged)} {shlex.quote(dest)}")
-        if rc != 0:
-            # Never leave the staged copy behind: it is the whole file, sitting
-            # in a directory nobody asked for it to be in.
-            await self.run(f"rm -rf {shlex.quote(staged)}")
-            return rc, out.strip() or f"could not move {staged} to {dest}"
-        return 0, f"{local} -> {dest} (staged in {self.staging_dir}, moved as root)"
+        if not name:
+            return 1, "invalid path"
+        token = f"{os.getpid()}-{secrets.token_hex(4)}"
+        staged = f"{self.staging_dir}/.moabile-{token}"
+        dest = f"{remote.rstrip('/')}/{name}" if as_dir else (remote.rstrip("/") or "/")
+        staged_q, dest_q = shlex.quote(staged), shlex.quote(dest)
+        moved = False
+        try:
+            rc, out = await self.copy_in(local, staged)
+            if rc != 0:
+                return rc, out
+            parent = dest.rpartition("/")[0]
+            if parent:
+                await self.run(f"mkdir -p -- {shlex.quote(parent)}")
+            if Path(local).is_dir() and dest.strip("/"):
+                bak_q = shlex.quote(f"{dest.rstrip('/')}.moabile-old-{token}")
+                move = (
+                    f"if [ -e {dest_q} ] || [ -L {dest_q} ]; then "
+                    f"mv -- {dest_q} {bak_q} && {{ "
+                    f"if mv -- {staged_q} {dest_q}; then rm -rf -- {bak_q}; "
+                    f"else rm -rf -- {dest_q}; mv -- {bak_q} {dest_q}; false; fi; }}; "
+                    f"else mv -- {staged_q} {dest_q}; fi"
+                )
+            else:
+                move = (
+                    f"if [ -d {dest_q} ]; then "
+                    "printf '%s\\n' 'destination is a directory' >&2; false; "
+                    f"else mv -- {staged_q} {dest_q}; fi"
+                )
+            rc, out = await self.run(move, timeout=600)
+            if rc != 0:
+                return rc, out.strip() or f"could not move {staged} to {dest}"
+            moved = True
+            return 0, f"{local} -> {dest} (staged in {self.staging_dir}, moved as root)"
+        finally:
+            if not moved:
+                # Never leave the staged copy behind: it is the whole file, sitting
+                # in a directory nobody asked for it to be in.
+                with contextlib.suppress(Exception):
+                    rc_rm, _ = await self.run(f"rm -rf -- {staged_q}", root=False)
+                    if rc_rm != 0 and self.root:
+                        await self.run(f"rm -rf -- {staged_q}")
 
     async def pull(self, remote: str, local: str) -> tuple[int, str]:
         """Copy device -> host. (exit code, what to report)."""
@@ -3029,17 +4385,18 @@ class DevicePanel(Vertical):
         s["frida"] = [f"pid {pid}" if pid else "not running"]
         for key, lines in s.items():
             body = " · ".join(ln.strip() for ln in lines if ln.strip() and not not_there(ln))
-            self.write(f"  [b]{key:<{width}}[/] {escape(body) or '-'}")
+            pad = " " * max(0, width - len(key))
+            self.write(f"  [b]{escape(key)}{pad}[/] {escape(body) or '-'}")
 
     async def install(self, path: str) -> tuple[int, str]:
         """Install an app package off the host. (exit code, what to report)."""
         raise NotImplementedError
 
-    async def existing_exports(self, dest: str) -> list[Path]:
+    async def existing_exports(self, dest: str, *, pkg: str | None = None) -> list[Path]:
         """Paths of any exported files that already exist in dest."""
         return []
 
-    async def save_app(self, dest: str) -> None:
+    async def save_app(self, dest: str, *, pkg: str | None = None) -> None:
         """Save the selected app's package into a host directory."""
         raise NotImplementedError
 
@@ -3125,37 +4482,49 @@ class DevicePanel(Vertical):
         """Check for Google Play ART update (com.google.android.art), which breaks frida."""
         return True
 
-    async def clear_app_data(self) -> bool:
+    async def clear_app_data(self, *, pkg: str | None = None) -> bool:
         """Clear all data for the selected app without uninstalling it."""
         raise NotImplementedError
 
+    async def _local_frida_version(self) -> tuple[str | None, str]:
+        rc, out = await sh("frida", "--version")
+        if rc != 0:
+            return None, out
+        m = re.search(r"\d+(?:\.\d+)+", out)
+        return (m.group() if m else None), out
+
+    async def _resolve_client_cmd(
+        self, tool: str, bin_fn: Callable[[str], Path], *, need_objection: bool = False,
+    ) -> str:
+        if not (ver := self.frida_version):
+            return tool
+        vdir = client_venv_dir(ver)
+        ready = (vdir / ".ready").is_file()
+        bin_path = bin_fn(ver)
+        if ready and bin_path.exists():
+            return str(bin_path)
+        local_ver, _ = await self._local_frida_version()
+        if local_ver == ver and (not need_objection or shutil.which(tool)):
+            return tool
+        had_ready = client_venv_ready(ver)
+        installed = await ensure_client_venv(ver, self.write)
+        if installed and bin_path.exists():
+            return str(bin_path)
+        if need_objection and had_ready:
+            obj_bin = await ensure_client_objection(ver, self.write)
+            if obj_bin and obj_bin.exists():
+                return str(obj_bin)
+        return tool
+
     async def get_frida_cmd(self) -> str:
         """Resolve the frida client executable to run for this panel."""
-        if not self.frida_version:
-            return "frida"
-        _, out = await sh("frida", "--version")
-        if (m := re.search(r"\d+(?:\.\d+)+", out)) and m.group() == self.frida_version:
-            return "frida"
-        bin_path = await ensure_client_venv(self.frida_version, self.write)
-        if bin_path and bin_path.exists():
-            return str(bin_path)
-        return "frida"
+        return await self._resolve_client_cmd("frida", client_frida_bin)
 
     async def get_objection_cmd(self) -> str:
         """Resolve the objection client executable to run for this panel."""
-        if not self.frida_version:
-            return "objection"
-        bin_path = client_objection_bin(self.frida_version)
-        if bin_path.exists():
-            return str(bin_path)
-        _, out = await sh("frida", "--version")
-        if ((m := re.search(r"\d+(?:\.\d+)+", out)) and m.group() == self.frida_version
-                and shutil.which("objection")):
-            return "objection"
-        bin_installed = await ensure_client_venv(self.frida_version, self.write)
-        if bin_installed and bin_path.exists():
-            return str(bin_path)
-        return "objection"
+        return await self._resolve_client_cmd(
+            "objection", client_objection_bin, need_objection=True,
+        )
 
     # -------------------------------------------------------------- lifecycle
 
@@ -3171,14 +4540,15 @@ class DevicePanel(Vertical):
         now = await self.stats()
         if not self.is_attached:         # closed or unplugged while this was in flight
             return
+        if not self._mirror_starting and self.mirror and self.mirror.poll() is not None:
+            self.mirror = None
+            self._mirror_drainer = None
         # ● and ○, the marks the device list already uses, with the pid beside
         # the ones that have one: "on pid 9001" three times over did not fit a
         # panel with another panel beside it.
         frida = f"[$success]●[/] {now['frida']}" if now.get("frida") else "[dim]○[/]"
-        mirror = (f"[$success]●[/] {self.mirror.pid}"
-                  if self.mirror and self.mirror.poll() is None else "[dim]○[/]")
+        mirror = f"[$success]●[/] {self.mirror.pid}" if self.mirror else "[dim]○[/]"
         logs = "[$success]●[/]" if self.log_stream in self.streams else "[dim]○[/]"
-        filter_badge = f" [cyan]/{escape(self.log_filter)}[/]" if self.log_filter else ""
         batt = f"{level}%" if (level := now.get("batt", "?")) != "?" else "?"
         # Suppressed as one block: the panel can be torn down between the check
         # above and here, and its children go first — so every child lookup in
@@ -3197,21 +4567,34 @@ class DevicePanel(Vertical):
                 # Static.update() has no fallback for markup it cannot parse.
                 f"[dim]ip   [/] {escape(now.get('ip') or '?')}\n"
                 f"[dim]frida[/] {frida}   [dim]{self.mirror_tool}[/] {mirror}"
-                f"   [dim]{self.log_stream}[/] {logs}{filter_badge}"
+                f"   [dim]{self.log_stream}[/] {logs}"
             )
 
     async def shutdown(self) -> None:
         """Kill everything this panel started; nothing outlives the TUI."""
+        self._shutting_down = True
+        reap_procs: list[subprocess.Popen[Any]] = []
         with contextlib.suppress(NoMatches):     # already partly torn down
-            self.term.stop()
-        reap(self.mirror)
-        self.mirror = None
-        if getattr(self, "_mirror_log", None):
-            with contextlib.suppress(Exception):
-                self._mirror_log.close()
-            self._mirror_log = None
+            for pane in list(self.panes):
+                if (
+                    isinstance(pane, TerminalPane)
+                    and (proc := pane.proc) is not None
+                    and proc.poll() is None
+                ):
+                    reap_procs.append(proc)
+                    pane.proc = None
+                pane.stop(sync=False)
+        if self.mirror:
+            proc, self.mirror = self.mirror, None
+            reap_procs.append(proc)
         for name in list(self.streams):
             self.stop_stream(name)          # the same whole-group kill as a toggle
+        if reap_procs:
+            await asyncio.gather(*(asyncio.to_thread(_reap_force, p) for p in reap_procs))
+
+    async def on_unmount(self) -> None:
+        if not self._shutting_down:
+            await self.shutdown()
 
     # ------------------------------------------------------------ frida-server
 
@@ -3232,27 +4615,34 @@ class DevicePanel(Vertical):
 
     async def toggle_frida(self) -> None:
         """Start frida-server, or stop it if it is already up."""
-        if not (pid := await self.frida_pid()):
-            await self.ensure_frida()
-            return
-        self.write(f"kill    {self.server_path} (pid {pid})")
-        rc, out = await self.run(self.kill_frida(pid))
-        if rc != 0 and out.strip():
-            self.write(f"[red]{escape(out.strip())}")
-        await asyncio.sleep(0.5)
-        still = await self.frida_pid()
-        if still:
-            self.fail(f"frida-server is still running, pid {still}")
-        else:
-            self.write("[dim]frida-server stopped")
-        await self.refresh_stats()
+        async with self._frida_lock:
+            if not self.still_attached:
+                return
+            if not (pid := await self.frida_pid()):
+                await self._ensure_frida_locked()
+                return
+            if not self.still_attached:
+                return
+            self.write(f"kill    {self.server_path} (pid {pid})")
+            rc, out = await self.run(self.kill_frida(pid))
+            if rc != 0 and out.strip():
+                self.write(f"[red]{escape(out.strip())}")
+            await asyncio.sleep(0.5)
+            still = await self.frida_pid()
+            if not self.still_attached:
+                return
+            if still:
+                self.fail(f"frida-server is still running, pid {still}")
+            else:
+                self.write("[dim]frida-server stopped")
+            await self.refresh_stats()
 
     def junk_files(self) -> str:
         """Every path a frida-server install of ours may have left behind."""
         extra_junk = f"{self.jb}/usr/lib/frida-1.0" if hasattr(self, "jb") else ""
-        detected = getattr(self, "_detected_server_path", None)
         return " ".join(dict.fromkeys(
-            filter(None, (self.server_path, detected, self.server_junk, extra_junk))
+            filter(None, (self.server_path, self._detected_server_path,
+                          self.server_junk, extra_junk))
         ))
 
     async def do_purge(self, verbose: bool = True, log_prefix: str = "removed") -> bool:
@@ -3267,11 +4657,12 @@ class DevicePanel(Vertical):
         log_path = (f"{self.staging_dir}/frida-server.log"
                     if self.staging_dir else f"{self.server_path}.log")
         await self.run(f"rm -f {shlex.quote(log_path)}")
-        self._detected_server_path = None
-        if rc != 0 and out.strip():
+        if rc != 0:
             if verbose:
-                self.fail(out.strip())
+                self.fail(out.strip() or f"rm exited {rc}")
             return False
+        self._detected_server_path = None
+        self.frida_version = None
         if verbose:
             self.write(f"[dim]{log_prefix} {junk}")
         await self.refresh_stats()
@@ -3291,102 +4682,148 @@ class DevicePanel(Vertical):
             "leave it on the device",
             extra=("a", "purge device frida AND all local client environments"),
         ))
-        if not choice:
+        if not choice or not self.still_attached:
             return
-        await self.do_purge(verbose=True, log_prefix="removed")
+        async with self._frida_lock:
+            if not self.still_attached:
+                return
+            purged = await self.do_purge(verbose=True, log_prefix="removed")
         if choice == "a":
-            cleaned = purge_all_client_venvs()
-            self.prune_cache("")
+            def _live_extras() -> set[str]:
+                return self._active_frida_versions(
+                    "", getattr(self.mob, "panels", ()), None if purged else self,
+                )
+
+            cleaned = await purge_all_client_venvs(_live_extras)
+            await self.prune_cache("", _live_extras)
             self.write(f"[dim]removed {cleaned} local frida client environment(s)")
 
-    async def ensure_frida(self, custom_ver: str = "") -> bool:
+    async def _choose_frida_version(self, ver: str, arch: str) -> tuple[bool, str] | None:
+        """Ask whether to install/replace frida-server or start existing / custom build."""
+        there = await self.server_bytes()
+        if not self.still_attached:
+            return None
+        if there is not None:
+            self.write(f"found   [b]{self.server_path}[/] already on the device"
+                       f" ({there // 1024} KiB)")
+            choice = await self.mob.push_screen_wait(ConfirmScreen(
+                f"{self.server_path} is already on {self.serial} ({there // 1024} KiB)",
+                f"replace it with the build matching frida {ver} ({arch})",
+                "start the one that is already there",
+                extra=("c", "download and install a specific frida version"),
+            ))
+            if not self.still_attached:
+                return None
+            if not choice:
+                return False, ver
+        else:
+            choice = await self.mob.push_screen_wait(ConfirmScreen(
+                f"frida-server is not on {self.serial}",
+                f"download and install client version frida {ver} ({arch})",
+                "cancel",
+                extra=("c", "download and install a specific frida version"),
+            ))
+            if not choice or not self.still_attached:
+                return None
+        if choice == "c":
+            chosen = await self.mob.push_screen_wait(AskScreen(
+                "install specific frida version", "", "e.g. 16.7.19 or 15.2.2",
+                history=getattr(self.mob, "frida_version_history", None),
+            ))
+            if not self.still_attached or not chosen or not chosen.strip():
+                return None
+            ver = chosen.strip().lstrip("vV")
+            if not re.fullmatch(r"\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)?", ver):
+                self.fail(f"invalid frida version: {chosen.strip()!r}")
+                return None
+            self.write(f"custom  [b]frida {escape(ver)}[/] · device [b]{escape(self.cpu)}[/]"
+                       f" -> server [b]{self.frida_platform}-{arch}[/]")
+        return True, ver
+
+    async def ensure_frida(self) -> bool:
         """Make sure frida-server is running, installing it if needed. Verbose."""
+        async with self._frida_lock:
+            return await self._ensure_frida_locked()
+
+    async def _ensure_frida_locked(self) -> bool:
+        pid = await self.frida_pid()
+        if not self.still_attached:
+            return False
+        if not pid:
+            blocker = await self.frida_blocker()
+            if not self.still_attached:
+                return False
+            if blocker:
+                self.fail(blocker)
+                return False
         if not await self.check_art_module():
             return False
-        if not custom_ver and (pid := await self.frida_pid()):
+        if pid:
             self.write(f"frida-server already running, pid {pid} ({self.server_path})")
             await self.warn_drift()
             return True
-        if blocker := await self.frida_blocker():
-            self.fail(blocker)
+        # The server must match the local client version exactly or attach fails.
+        ver, out = await self._local_frida_version()
+        if not self.still_attached:
             return False
-        ver = custom_ver
-        if not ver:
-            # The server must match the local client version exactly or attach fails.
-            # Searched, not matched whole: sh() folds stderr in, and one deprecation
-            # warning from the frida wheel used to read as "frida is not installed".
-            _, out = await sh("frida", "--version")
-            if not (found := re.search(r"\d+(?:\.\d+)+", out)):
-                self.fail(f"frida did not report a version: {out.strip()[:80] or 'no output'}")
-                return False
-            ver = found.group()
+        if ver is None:
+            self.fail(f"frida did not report a version: {out.strip()[:80] or 'no output'}")
+            return False
         arch = self.server_arch()
         if arch is None:
             # Guessing here installs a binary the device cannot execute, and the
             # failure shows up later as an unexplained "did not stay up".
             self.fail(f"no frida-server build for {self.kind} cpu {self.cpu!r}")
             return False
-        if not custom_ver:
-            self.write(f"client  [b]frida {ver}[/] · device [b]{escape(self.cpu)}[/]"
-                       f" -> server [b]{self.frida_platform}-{arch}[/]")
-            # Something is already there: it may be a build someone put on the
-            # device on purpose, or the same version we would push anyway, so
-            # replacing it silently is the one thing not to do.
-            if (there := await self.server_bytes()) is not None:
-                self.write(f"found   [b]{self.server_path}[/] already on the device"
-                           f" ({there // 1024} KiB)")
-                choice = await self.mob.push_screen_wait(ConfirmScreen(
-                    f"{self.server_path} is already on {self.serial} ({there // 1024} KiB)",
-                    f"replace it with the build matching frida {ver} ({arch})",
-                    "start the one that is already there",
-                    extra=("c", "download and install a specific frida version"),
-                ))
-                if not choice:
-                    ok = await self.launch_server("the frida-server already on the device")
-                    if ok:
-                        await self.warn_drift()
-                    return ok
-            else:
-                choice = await self.mob.push_screen_wait(ConfirmScreen(
-                    f"frida-server is not on {self.serial}",
-                    f"download and install client version frida {ver} ({arch})",
-                    "cancel",
-                    extra=("c", "download and install a specific frida version"),
-                ))
-                if not choice:
-                    return False
-            if choice == "c":
-                chosen = await self.mob.push_screen_wait(AskScreen(
-                    "install specific frida version", "", "e.g. 16.7.19 or 15.2.2",
-                    history=getattr(self.mob, "frida_version_history", None),
-                ))
-                if not chosen or not chosen.strip():
-                    return False
-                ver = chosen.strip().lstrip("vV")
-                if not re.fullmatch(r"\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)?", ver):
-                    self.fail(f"invalid frida version: {chosen.strip()!r}")
-                    return False
-                self.write(f"custom  [b]frida {ver}[/] · device [b]{escape(self.cpu)}[/]"
-                           f" -> server [b]{self.frida_platform}-{arch}[/]")
-        else:
-            self.write(f"custom  [b]frida {ver}[/] · device [b]{escape(self.cpu)}[/]"
-                       f" -> server [b]{self.frida_platform}-{arch}[/]")
-        if (payload := await self.server_files(ver, arch)) is None:
+        self.write(f"client  [b]frida {ver}[/] · device [b]{escape(self.cpu)}[/]"
+                   f" -> server [b]{self.frida_platform}-{arch}[/]")
+        picked = await self._choose_frida_version(ver, arch)
+        if picked is None:
             return False
-        self.frida_version = ver
-        await self.do_purge(verbose=True, log_prefix="purge  ")
-        for local, remote in payload:
-            self.write(f"push    [b]{local.name}[/] -> [b]{remote}[/]"
-                       f"  [dim]({local.stat().st_size // 1024} KiB)[/]")
-            rc, out = await self.push(str(local), remote)
-            if rc != 0:
-                self.fail(f"push failed: {out.strip()}")
-                # do not leave a server with no agent beside it, or vice versa
-                await self.do_purge(verbose=False)
+        should_install, ver = picked
+        if not should_install:
+            ok = await self.launch_server("the frida-server already on the device")
+            if ok:
+                await self.warn_drift()
+            return ok
+        _ACTIVE_FRIDA_VERSIONS[ver] = _ACTIVE_FRIDA_VERSIONS.get(ver, 0) + 1
+        try:
+            if (payload := await self.server_files(ver, arch)) is None:
                 return False
-            await self.run(f"chmod 755 {shlex.quote(remote)}")
-        self._detected_server_path = None
-        return await self.launch_server(f"frida-server {ver} ({arch})")
+            if not self.still_attached:
+                return False
+            await self.do_purge(verbose=True, log_prefix="purge  ")
+            for local, remote in payload:
+                try:
+                    size_kib = local.stat().st_size // 1024
+                except OSError as exc:
+                    self.fail(f"push failed: {exc.strerror or exc}")
+                    await self.do_purge(verbose=False)
+                    return False
+                self.write(f"push    [b]{escape(local.name)}[/] -> [b]{escape(remote)}[/]"
+                           f"  [dim]({size_kib} KiB)[/]")
+                rc, out = await self.push(str(local), remote)
+                if rc != 0:
+                    self.fail(f"push failed: {out.strip()}")
+                    # do not leave a server with no agent beside it, or vice versa
+                    await self.do_purge(verbose=False)
+                    return False
+                await self.run(f"chmod 755 {shlex.quote(remote)}")
+            if not self.still_attached:
+                return False
+            self._detected_server_path = None
+            ok = await self.launch_server(f"frida-server {ver} ({arch})")
+            if ok:
+                self.frida_version = ver
+            return ok
+        finally:
+            if (left := _ACTIVE_FRIDA_VERSIONS.get(ver, 0) - 1) > 0:
+                _ACTIVE_FRIDA_VERSIONS[ver] = left
+            else:
+                _ACTIVE_FRIDA_VERSIONS.pop(ver, None)
+
+    def _server_version_candidates(self) -> list[str]:
+        return [self._detected_server_path or self.server_path]
 
     async def warn_drift(self) -> None:
         """Say so when the server on the device is not the client's version.
@@ -3395,29 +4832,88 @@ class DevicePanel(Vertical):
         not names neither number — so a mismatch reads as a broken device
         rather than as the one-line fix it is.
         """
-        _, out = await sh("frida", "--version")
-        here = re.search(r"\d+(?:\.\d+)+", out)
-        srv = getattr(self, "_detected_server_path", None) or self.server_path
-        _, out = await self.run(f"{srv} --version")
-        there = re.search(r"\d+(?:\.\d+)+", out)
+        here_ver, _ = await self._local_frida_version()
+        there = None
+        for srv in self._server_version_candidates():
+            rc, out = await self.run(f"{shlex.quote(srv)} --version")
+            if rc == 0 and (m := re.search(r"\d+(?:\.\d+)+", out)):
+                there = m
+                if self._detected_server_path is None and srv != self.server_path:
+                    self._detected_server_path = srv
+                break
         if there:
             self.frida_version = there.group()
-        if here and there and here.group() != there.group():
+        if here_ver and there and here_ver != there.group():
             ver = there.group()
-            vbin = client_frida_bin(ver)
-            if vbin.exists():
+            if client_venv_ready(ver):
                 self.write(f"[dim]frida-server {ver} on the device"
-                           f" — using isolated client {ver} (system is {here.group()})[/]")
+                           f" — using isolated client {ver} (system is {here_ver})[/]")
             else:
                 self.write(f"[yellow]frida-server {ver} on the device"
-                           f" (system is {here.group()}) — isolated client {ver} will be used[/]")
+                           f" (system is {here_ver}) — isolated client {ver} will be used[/]")
 
     async def server_files(self, ver: str, arch: str) -> list[tuple[Path, str]] | None:
         """(local file, where it goes on the device) for everything frida needs."""
         raise NotImplementedError
 
     @staticmethod
-    def prune_cache(ver: str) -> None:
+    def _active_frida_versions(
+        exclude_ver: str = "",
+        panels: Iterable[DevicePanel] = (),
+        self_panel: DevicePanel | None = None,
+    ) -> set[str]:
+        active = {
+            v for v, count in _ACTIVE_FRIDA_VERSIONS.items()
+            if count > 0 and v != exclude_ver
+        }
+        active |= {
+            p.frida_version for p in panels
+            if p is not self_panel and p.frida_version and p.frida_version != exclude_ver
+        }
+        return active
+
+    async def _fetch_arch_file(
+        self,
+        ver: str,
+        archs: list[str],
+        name_for: Callable[[str], str],
+        url_for: Callable[[str], str],
+        *,
+        pipe: str = "",
+        extra_cached: Callable[[str], Path | None] | None = None,
+    ) -> tuple[str, Path] | None:
+        """Pick cached or download frida archive/binary across arch fallbacks."""
+        await self.prune_cache(
+            ver,
+            lambda: self._active_frida_versions(ver, getattr(self.mob, "panels", ()), self),
+        )
+        for a in archs:
+            if extra_cached and (hit := extra_cached(a)) is not None:
+                return a, hit
+            local = CACHE / name_for(a)
+            try:
+                size = local.stat().st_size if local.exists() else 0
+            except OSError:
+                size = 0
+            if size >= MIN_SERVER_BYTES:
+                self.write(f"cached  [b]{escape(str(local))}[/] ({size // 1024} KiB)")
+                return a, local
+            is_last = (a == archs[-1])
+            self._last_download_err = None
+            if await self.download(url_for(a), local, pipe=pipe, quiet=not is_last):
+                return a, local
+            if not is_last:
+                if self._last_download_err == "error":
+                    return None
+                self.write(f"[dim]{self.frida_platform}-{a} not found, "
+                           f"trying fallback {self.frida_platform}-{archs[-1]}...[/]")
+        return None
+
+    @staticmethod
+    async def prune_cache(
+        ver: str,
+        keep_extra: Iterable[str] | Callable[[], Iterable[str]] = (),
+    ) -> None:
         """Keep one version's worth. The server has to match the local client
         exactly, so a build for a frida that has since been upgraded past will
         never be pushed again — and each one is tens of megabytes.
@@ -3429,20 +4925,54 @@ class DevicePanel(Vertical):
         """
         try:
             CACHE.mkdir(parents=True, exist_ok=True)
+            entries = list(CACHE.iterdir())
         except OSError:
             return
-        keep = {ver} if ver else set()
-        if CLIENTS_CACHE.exists():
-            keep |= {d.name.removeprefix("frida-") for d in CLIENTS_CACHE.iterdir() if d.is_dir()}
-        for stale in CACHE.iterdir():
-            if stale.name == "clients" or any(
-                f"-{v}-" in stale.name or f"_{v}_" in stale.name for v in keep
+        static_keep: set[str] | None = (
+            None if callable(keep_extra) else {v for v in keep_extra if v}
+        )
+
+        def _compute_keep() -> set[str]:
+            keep = ({ver} if ver else set()) | (
+                {v for v in keep_extra() if v}
+                if callable(keep_extra) else (static_keep or set())
+            )
+            keep |= {v for v, count in _ACTIVE_FRIDA_VERSIONS.items() if count > 0}
+            if CLIENTS_CACHE.exists():
+                with contextlib.suppress(OSError):
+                    keep |= {
+                        d.name.removeprefix("frida-")
+                        for d in CLIENTS_CACHE.iterdir()
+                        if d.is_dir() and not d.is_symlink() and d.name.startswith("frida-")
+                    }
+            return keep
+
+        def _matches(name: str, keep: set[str]) -> bool:
+            return any(f"-{v}-" in name or f"_{v}_" in name for v in keep)
+
+        keep = _compute_keep()
+        for stale in entries:
+            if (
+                stale.name == "clients"
+                or stale.name.startswith(".")
+                or _matches(stale.name, keep)
             ):
                 continue
-            if stale.is_dir():
-                shutil.rmtree(stale, ignore_errors=True)
-            else:
-                stale.unlink(missing_ok=True)
+            if (existing := _DOWNLOAD_LOCKS.get(stale)) is not None and existing.locked():
+                continue
+            lock = _DOWNLOAD_LOCKS.setdefault(stale, asyncio.Lock())
+            async with lock:
+                keep = _compute_keep()
+                if _matches(stale.name, keep):
+                    continue
+                try:
+                    if stale.is_dir() and not stale.is_symlink():
+                        await asyncio.to_thread(shutil.rmtree, stale, ignore_errors=True)
+                    else:
+                        await asyncio.to_thread(stale.unlink, missing_ok=True)
+                except OSError:
+                    continue
+                keep = _compute_keep()
 
     async def download(self, url: str, into: Path, pipe: str = "", quiet: bool = False) -> bool:
         """Fetch url into a file, optionally through a decompressor.
@@ -3450,21 +4980,44 @@ class DevicePanel(Vertical):
         Anything short is a cut connection or an error page, never a build:
         pushing one of those fails on the device with nothing that says why.
         """
-        self.write(f"fetch   {url}")
-        # Quoted: the cache directory comes from HOME or XDG_CACHE_HOME, and
-        # one apostrophe there ended the string and handed the rest of the
-        # path to the shell as commands.
-        rc, out = await sh("sh", "-c",
-                           f"curl -fsSL {shlex.quote(url)}{pipe} > {shlex.quote(str(into))}",
-                           timeout=600)
-        if rc != 0 or not into.exists() or into.stat().st_size < MIN_SERVER_BYTES:
-            size = into.stat().st_size if into.exists() else 0
-            into.unlink(missing_ok=True)
-            if not quiet:
-                self.fail(f"download failed ({size} bytes): {out.strip()[:200]}")
-            return False
-        self.write(f"fetched {into.stat().st_size // 1024} KiB")
-        return True
+        lock = _DOWNLOAD_LOCKS.setdefault(into, asyncio.Lock())
+        async with lock:
+            self._last_download_err = None
+            with contextlib.suppress(OSError):
+                if into.exists() and into.stat().st_size >= MIN_SERVER_BYTES:
+                    return True
+            self.write(f"fetch   {escape(url)}")
+            part: Path | None = None
+            try:
+                into.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{into.name}.", suffix=".part", dir=into.parent,
+                )
+                os.close(fd)
+                part = Path(tmp_name)
+                cmd_str = (
+                    f"curl -fsSL --proto '=https' --proto-redir '=https' "
+                    f"{shlex.quote(url)}{pipe} > {shlex.quote(str(part))}"
+                )
+                rc, out = await sh("sh", "-c", cmd_str, timeout=600)
+                if rc != 0 or not part.exists() or part.stat().st_size < MIN_SERVER_BYTES:
+                    size = part.stat().st_size if part.exists() else 0
+                    is_404 = rc != 0 and "404" in out
+                    self._last_download_err = "404" if is_404 else "error"
+                    if not quiet or not is_404:
+                        self.fail(f"download failed ({size} bytes): {out.strip()[:200]}")
+                    return False
+                part.replace(into)
+                self.write(f"fetched {into.stat().st_size // 1024} KiB")
+                return True
+            except OSError as exc:
+                self._last_download_err = "error"
+                self.fail(f"cache error for {into}: {exc.strerror or exc}")
+                return False
+            finally:
+                if part is not None:
+                    with contextlib.suppress(OSError):
+                        part.unlink(missing_ok=True)
 
     async def server_bytes(self) -> int | None:
         """Size of the frida-server already on the device, or None if there is none.
@@ -3472,33 +5025,44 @@ class DevicePanel(Vertical):
         wc, not `ls -l`: its output is one number on every toybox, busybox and
         Darwin build, where the columns of ls are not.
         """
-        _, out = await self.run(f"[ -f {self.server_path} ] && wc -c < {self.server_path}")
-        return next((int(tok) for tok in out.split() if tok.isdigit()), None)
+        srv_q = shlex.quote(self.server_path)
+        rc, out = await self.run(f"[ -f {srv_q} ] && wc -c < {srv_q}")
+        if rc != 0:
+            return None
+        return next((int(tok) for tok in out.split() if tok.isascii() and tok.isdigit()), None)
 
     async def launch_server(self, what: str) -> bool:
         """chmod and start whatever is at server_path, then confirm it stayed up."""
-        path = getattr(self, "_detected_server_path", None) or self.server_path
+        path = self._detected_server_path or self.server_path
+        path_q = shlex.quote(path)
         log_path = f"{self.staging_dir}/frida-server.log" if self.staging_dir else f"{path}.log"
         if old_pid := await self.frida_pid():
             await self.run(self.kill_frida(old_pid))
             await asyncio.sleep(0.3)
-        self.write(f"chmod   755 {path}")
-        await self.run(f"chmod 755 {shlex.quote(path)}")
+        self.write(f"chmod   755 {escape(path)}")
+        await self.run(f"chmod 755 {path_q}")
         await self.run(f"rm -f {shlex.quote(log_path)}")
-        self.write(f"exec    nohup {path} &   [dim](as root)[/]")
+        self.write(f"exec    nohup {escape(path)} &   [dim](as root)[/]")
         # </dev/null as well as the redirected output: over ssh the channel
         # stays open while anything still holds stdin, and the call that
         # started the server would never return.
-        await self.run(f"nohup {path} >{shlex.quote(log_path)} 2>&1 </dev/null &")
+        await self.run(f"nohup {path_q} >{shlex.quote(log_path)} 2>&1 </dev/null &")
         pid = None
         for _ in range(6):
             await asyncio.sleep(0.5)
-            if pid := await self.frida_pid():
+            if not self.still_attached:
+                return False
+            pid = await self.frida_pid()
+            if not self.still_attached:
+                return False
+            if pid:
                 break
         if pid:
-            self.write(f"[green]{what} is up, pid {pid}[/]")
+            self.write(f"[green]{escape(what)} is up, pid {pid}[/]")
         else:
             _, err = await self.run(f"cat {shlex.quote(log_path)} 2>/dev/null")
+            if not self.still_attached:
+                return False
             clean_err = " · ".join(ln.strip() for ln in err.strip().splitlines() if ln.strip())
             if len(clean_err) > 120:
                 clean_err = clean_err[:117] + "…"
@@ -3513,45 +5077,43 @@ class DevicePanel(Vertical):
 
     def stop_stream(self, name: str) -> bool:
         """Stop a running stream. True if there was one."""
-        if proc := self.streams.pop(name, None):
+        proc = self.streams.pop(name, None)
+        if proc is not None:
             # The whole group: killing adb alone leaves whatever it spawned
             # holding the pipe open, so the reader never sees EOF and the
             # stream never reports that it ended.
-            safe_killpg(getattr(proc, "pid", None), signal.SIGKILL)
+            safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
-            return True
-        return False
+        pane = self.stream_panes.pop(name, None)
+        if pane is not None and pane.running:
+            pane.stop()
+        return proc is not None
 
-    def start_stream(self, name: str, *cmd: str, keep: str = "") -> None:
-        """Run a long-running command whose output lands in this panel.
+    def start_stream(
+        self, name: str, *cmd: str, keep: str = "", label: str = "",
+    ) -> None:
+        """Run a long-running command whose output lands in a tabbed log pane.
 
         `keep` drops every line that does not contain it, for a stream the tool
         itself cannot narrow: idevicesyslog filters by process name and by
         nothing else, and the pid is the precise question. See
         IosPanel.log_command.
         """
-        if not self.is_attached:         # unplugged while the question was up
+        if self._shutting_down or not self.is_attached:       # unplugged while the question was up
             return
         if name not in self.streams and name not in self.starting:
+            old = self.stream_panes.pop(name, None)
+            if old is not None and old.running:
+                old.stop()
             self.starting.add(name)
-            self._stream(name, cmd, keep)
+            self._stream(name, cmd, keep, label or name)
 
     @work
-    async def _stream(self, name: str, cmd: tuple[str, ...], keep: str = "") -> None:
+    async def _stream(
+        self, name: str, cmd: tuple[str, ...], keep: str = "", label: str = "",
+    ) -> None:
         # A filter that keeps nothing looks exactly like a device with nothing
-        # to say, and on the ios syslog it is usually neither: the unified
-        # log's debug and info entries never reach that relay at all. Counted
-        # so it can be said once, after enough has gone by to mean something.
-        seen = kept = 0
-
-        def wanted(line: str) -> bool:
-            nonlocal kept
-            if keep and keep not in line:
-                return False
-            kept += 1
-            return not (self.log_filter and self.log_filter.lower() not in line.lower())
-
         self.said_ok(f"{name}-quiet")     # a stream restarted is news again
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -3564,50 +5126,98 @@ class DevicePanel(Vertical):
             return
         finally:
             self.starting.discard(name)
+        tabs = None
+        if not self._shutting_down and self.is_attached:
+            with contextlib.suppress(NoMatches):
+                tabs = self.query_one(f"#tabs-{self.uid}")
+        if tabs is None:
+            safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                await proc.wait()
+            return
         self.streams[name] = proc
-        # The command, not "<name> started": the caller used to print one and
-        # this the other, which said the same thing twice.
-        self.write(f"[dim]$ {shlex.join(cmd)}")
-        await self.refresh_stats()      # the stats line says what is running
-
+        self._pane_seq += 1
+        pane = StreamPane(
+            self, name, label or name, filter_text=self.log_filter,
+            pane_id=f"stream-{self.uid}-{self._pane_seq}",
+        )
+        self.stream_panes[name] = pane
+        self.mount(pane, before=tabs)
+        self._pane_started(pane)
+        self.write(f"[dim]$ {escape(shlex.join(cmd))}")
         assert proc.stdout
-        # logcat outruns the display: coalesce lines and repaint ten times a
-        # second instead of once per line, and never grow the buffer unbounded.
         buffer: list[str] = []
-        timer = self.set_interval(0.1, lambda: self._flush(buffer))
+
+        def flush_pane() -> None:
+            if buffer:
+                lines, buffer[:] = list(buffer), []
+                pane.append_lines(lines)
+
+        timer = self.set_interval(0.1, flush_pane)
+        # the stats line says what is running, without blocking output drain
+        stats_task = asyncio.create_task(self.refresh_stats())
         try:
-            # Chunks, not `async for line in stdout`: asyncio's readline() raises
-            # ValueError once a line passes its 64 KiB buffer, and one long
-            # stack trace in logcat was enough to take the whole app down.
-            tail = b""
-            while chunk := await proc.stdout.read(65536):
-                *lines, tail = (tail + chunk).split(b"\n")
-                for raw in lines:
-                    seen += 1
-                    if wanted(line := raw.decode(errors="replace").rstrip()):
-                        buffer.append(line)
-                if keep and not kept and seen > 300:
-                    self.say_once(f"{name}-quiet",
-                                  f"{seen} lines and none from {keep}: what the app logs"
-                                  " may not reach this stream at all — l twice for"
-                                  " everything on the device", quiet=True)
-                if len(tail) > MAX_LINE_BYTES:      # no newline in sight: cut it loose
-                    if wanted(cut := tail.decode(errors="replace")):
-                        buffer.append(cut)
-                    tail = b""
-                if len(buffer) > 500:
-                    del buffer[:-500]
-            if tail and wanted(last := tail.decode(errors="replace").rstrip()):
-                buffer.append(last)
+            await self._drain_stream_output(proc.stdout, name, keep, buffer)
         finally:
+            stats_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stats_task
             timer.stop()
-            self._flush(buffer)
-            # Ours only: stopping a stream and starting it again puts a new
-            # process under the same name, and forgetting that one here left
-            # it running with nothing holding it.
+            flush_pane()
+            if proc.returncode is None:
+                with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                    await asyncio.wait_for(proc.wait(), 0.2)
+            if proc.returncode is None:
+                safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    await proc.wait()
             if self.streams.get(name) is proc:
                 del self.streams[name]
+            if self.stream_panes.get(name) is pane and pane.running:
+                pane.mark_ended(proc.returncode or 0)
         self.write(f"[dim]{name} ended")
+        if self.is_attached:
+            await self.refresh_stats()
+
+    async def _drain_stream_output(
+        self,
+        stream: asyncio.StreamReader,
+        name: str,
+        keep: str,
+        buffer: list[str],
+    ) -> None:
+        seen = kept = 0
+
+        def wanted(line: str) -> bool:
+            nonlocal kept
+            if keep and keep not in line:
+                return False
+            kept += 1
+            return True
+
+        tail = b""
+        while chunk := await stream.read(65536):
+            *lines, tail = (tail + chunk).split(b"\n")
+            for raw in lines:
+                seen += 1
+                if wanted(line := raw.decode(errors="replace").rstrip()):
+                    buffer.append(line)
+            if keep and not kept and seen > 300:
+                self.say_once(
+                    f"{name}-quiet",
+                    f"{seen} lines and none from {keep}: what the app logs"
+                    " may not reach this stream at all — l twice for"
+                    " everything on the device",
+                    quiet=True,
+                )
+            if len(tail) > MAX_LINE_BYTES:
+                if wanted(cut := tail.decode(errors="replace")):
+                    buffer.append(cut)
+                tail = b""
+            if len(buffer) > 500:
+                del buffer[:-500]
+        if tail and wanted(last := tail.decode(errors="replace").rstrip()):
+            buffer.append(last)
 
 
 class AndroidPanel(DevicePanel):
@@ -3648,8 +5258,9 @@ class AndroidPanel(DevicePanel):
                       else self.adb("shell", script, timeout=timeout))
 
     async def copy_in(self, local: str, remote: str) -> tuple[int, str]:
-        self.write(f"[dim]$ adb push {shlex.join([local, remote])}")
-        rc, out = await self.adb("push", local, remote, timeout=600)
+        l_safe, r_safe = DeviceList._safe_path(local), DeviceList._safe_path(remote)
+        self.write(f"[dim]$ adb push {escape(shlex.join([l_safe, r_safe]))}")
+        rc, out = await self.adb("push", l_safe, r_safe, timeout=600)
         return rc, out.strip() or ("adb push failed" if rc else f"{local} -> {remote}")
 
     @property
@@ -3659,57 +5270,80 @@ class AndroidPanel(DevicePanel):
         return self.root
 
     async def pull(self, remote: str, local: str) -> tuple[int, str]:
-        self.write(f"[dim]$ adb pull {shlex.join([remote, local])}")
-        rc, out = await self.adb("pull", remote, local, timeout=600)
+        r_safe, l_safe = DeviceList._safe_path(remote), DeviceList._safe_path(local)
+        self.write(f"[dim]$ adb pull {escape(shlex.join([r_safe, l_safe]))}")
+        rc, out = await self.adb("pull", r_safe, l_safe, timeout=600)
         # adb pull is not root even where the shell is, so a file it refuses is
         # read back through su instead. Directories are left to adb.
         if rc != 0 and self.root and not remote.endswith("/"):
             return await self.cat_out(remote, local)
         return rc, out.strip() or ("adb pull failed" if rc else f"{remote} -> {local}")
 
-    async def cat_out(self, target: str, local: str) -> tuple[int, str]:
-        """Read a root-only file out through su, since adb pull is not root.
+    @staticmethod
+    def _strip_cat_marker(part: Path, marker_b: bytes) -> tuple[bool, int]:
+        raw_size = part.stat().st_size
+        if raw_size < len(marker_b):
+            return False, 0
+        with part.open("rb+") as check:
+            check.seek(raw_size - len(marker_b))
+            if check.read(len(marker_b)) != marker_b:
+                return False, 0
+            size = raw_size - len(marker_b)
+            check.truncate(size)
+            return True, size
 
-        Down a pipe into the file rather than collected first: what needs root
-        is a database or a keystore, and holding one of those whole in this
-        process is a copy nobody asked for. Into a ".part" beside it and moved
-        over the destination only once the read finished — this runs after adb
-        pull has already refused, and a file that was on the host before must
-        not end up replaced by half of one. With the same deadline everything
-        else gets: a device that goes away mid-read leaves adb blocked forever.
-        """
+    async def cat_out(self, target: str, local: str) -> tuple[int, str]:
+        """Read a root-only file out through su, since adb pull is not root."""
+        base = target.rsplit("/", 1)[-1]
+        if base in ("", ".", ".."):
+            return 1, "invalid path"
+        target_q = shlex.quote(target)
+        rc, out = await self.su(f"[ -f {target_q} ] && [ -r {target_q} ]")
+        if rc != 0:
+            return 1, out.strip() or f"{target}: unreadable even as root"
         dest = Path(local)
-        dest = dest / target.rsplit("/", 1)[-1] if dest.is_dir() else dest
-        part = dest.with_name(dest.name + ".part")
+        dest = dest / base if dest.is_dir() else dest
+        marker = f"__MOABILE_OK_{secrets.token_hex(8)}__"
+        marker_b = marker.encode()
+        part: Path | None = None
         err = b""
+        size = 0
         try:
-            with part.open("wb") as sink:
+            fd, part_name = tempfile.mkstemp(
+                prefix=".moabile-pull-", suffix=".part", dir=dest.parent,
+            )
+            part = Path(part_name)
+            with os.fdopen(fd, "wb") as sink:
                 proc = await asyncio.create_subprocess_exec(
                     "adb", "-s", self.serial, "exec-out", "su", "-c",
-                    # Quoted twice on purpose: once for the shell on the device
-                    # that adb's own argument joining hands this to, once for
-                    # the shell su runs it in. See AndroidPanel.su.
-                    shlex.quote(f"cat {shlex.quote(target)}"),
+                    shlex.quote(f"cat -- {target_q} 2>/dev/null && printf %s {marker}"),
                     stdin=asyncio.subprocess.DEVNULL, stdout=sink,
                     stderr=asyncio.subprocess.PIPE, start_new_session=True,
                 )
                 try:
                     _, err = await asyncio.wait_for(proc.communicate(), 600)
                 except (asyncio.TimeoutError, TimeoutError):
-                    safe_killpg(getattr(proc, "pid", None), signal.SIGKILL)
+                    safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
                     await proc.wait()
-                    err = f"{target}: timed out after 600s".encode()
-            size = part.stat().st_size
-            if proc.returncode or (not size and err.strip()):
+                    return 1, f"{target}: timed out after 600s"
+                except BaseException:
+                    safe_killpg(getattr(proc, "pid", None), signal.SIGKILL, own_group=True)
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        await proc.wait()
+                    raise
+            ok = False
+            if not proc.returncode:
+                ok, size = await asyncio.to_thread(self._strip_cat_marker, part, marker_b)
+            if proc.returncode or not ok:
                 return 1, (err.decode(errors="replace").strip()
                            or f"{target}: unreadable even as root")
             part.replace(dest)
         except OSError as exc:                 # adb gone, nowhere to write, no room
-            return 1, f"{part}: {exc.strerror or exc}"
+            return 1, f"{part or dest}: {exc.strerror or exc}"
         finally:
-            # Every way out but the one that moved it into place, cancellation
-            # included: half a file under a name nobody chose is litter.
-            part.unlink(missing_ok=True)
+            if part is not None:
+                with contextlib.suppress(OSError):
+                    part.unlink(missing_ok=True)
         return 0, f"{dest} ({size} bytes, via su)"
 
     @property
@@ -3724,52 +5358,31 @@ class AndroidPanel(DevicePanel):
 
     async def server_files(self, ver: str, arch: str) -> list[tuple[Path, str]] | None:
         """One binary, published ready to run."""
-        self.prune_cache(ver)
         archs = [arch]
         if arch == "arm64":
             archs.append("arm")
         elif arch == "x86_64":
             archs.append("x86")
-
-        for a in archs:
-            local = CACHE / f"frida-server-{ver}-{self.frida_platform}-{a}"
-            if local.exists() and local.stat().st_size >= MIN_SERVER_BYTES:
-                self.write(f"cached  [b]{local}[/] ({local.stat().st_size // 1024} KiB)")
-                return [(local, self.server_path)]
-            is_last = (a == archs[-1])
-            url = f"{FRIDA_RELEASES}/{ver}/frida-server-{ver}-{self.frida_platform}-{a}.xz"
-            if await self.download(url, local, pipe=" | xz -d", quiet=not is_last):
-                return [(local, self.server_path)]
-            if not is_last:
-                self.write(f"[dim]{self.frida_platform}-{a} not found, "
-                           f"trying fallback {self.frida_platform}-{archs[-1]}...[/]")
-        return None
+        picked = await self._fetch_arch_file(
+            ver, archs,
+            lambda a: f"frida-server-{ver}-{self.frida_platform}-{a}",
+            lambda a: f"{FRIDA_RELEASES}/{ver}/frida-server-{ver}-{self.frida_platform}-{a}.xz",
+            pipe=" | xz -d",
+        )
+        return [(picked[1], self.server_path)] if picked else None
 
     async def frida_blocker(self) -> str | None:
         return None if self.root else "frida-server needs root; without it use objection patchapk"
 
     async def detect_art_update(self) -> bool:
-        """Detect if Google Play ART update (com.google.android.art) is present.
-
-        ART updates delivered via Google Play Mainline are APEX packages
-        (see frida/frida#2958 and #3639). Standard 'pm list packages' omits APEX
-        packages on modern Android. We probe multiple vectors:
-        1. 'pm path com.google.android.art'
-        2. 'pm list packages --apex-only com.google.android.art'
-        3. 'pm list packages -s com.google.android.art'
-        4. 'pm list packages com.google.android.art'
-        5. Active APEX in /data/apex/active/com.google.android.art*
-        """
+        """Detect if Google Play ART update (/data/apex/active/com.google.android.art*) exists."""
         probe = (
-            "pm path com.google.android.art 2>/dev/null || "
-            "pm list packages --apex-only com.google.android.art 2>/dev/null || "
-            "pm list packages -s com.google.android.art 2>/dev/null || "
-            "pm list packages com.google.android.art 2>/dev/null || "
-            "ls -d /data/apex/active/com.google.android.art* 2>/dev/null || "
-            "ls -d /apex/com.google.android.art 2>/dev/null"
+            "pm path com.google.android.art 2>/dev/null; "
+            "ls -d /data/apex/active/com.google.android.art* 2>/dev/null; "
+            "true"
         )
         rc, out = await self.adb("shell", probe)
-        return rc == 0 and "com.google.android.art" in out
+        return rc == 0 and "/data/apex/active/com.google.android.art" in out
 
     async def check_art_module(self) -> bool:
         """Check for Google Play ART update (com.google.android.art), which breaks frida."""
@@ -3777,17 +5390,23 @@ class AndroidPanel(DevicePanel):
             return True
         if not await self.detect_art_update():
             return True
-        self._art_warned = True
+        if not self.still_attached:
+            return False
         choice = await self.mob.push_screen_wait(ConfirmScreen(
             f"ART update detected on {self.serial} (com.google.android.art)",
             "uninstall update & reboot device (fixes frida/frida#2958, #3639)",
             "continue anyway (frida may crash)",
         ))
+        if not self.still_attached:
+            return False
         if choice:
             self.write("uninstall com.google.android.art update...")
             rc, out = await self.adb("shell", "pm", "uninstall", "com.google.android.art")
-            if rc != 0 and self.root:
+            if (rc != 0 or "success" not in out.lower()) and self.root:
                 rc, out = await self.su("pm uninstall com.google.android.art")
+            if rc != 0 or "success" not in out.lower():
+                self.fail(f"uninstall failed: {out.strip() or 'failed'}")
+                return False
             self.write(f"uninstall result: {escape(out.strip()) or 'done'}")
             self.write("rebooting device...")
             if self.root:
@@ -3795,20 +5414,22 @@ class AndroidPanel(DevicePanel):
             else:
                 await self.adb("shell", "reboot")
             return False
+        self._art_warned = True
         self.write("[yellow]warning:[/] com.google.android.art is active"
                    " — frida may crash (see frida/frida#2958, #3639)")
         return True
 
-    async def clear_app_data(self) -> bool:
+    async def clear_app_data(self, *, pkg: str | None = None) -> bool:
         """Clear all data for the selected app without uninstalling it."""
-        if not self.package:
+        pkg = pkg or self.package
+        if not pkg:
             return False
-        self.write(f"clear   [b]{escape(self.package)}[/] (pm clear)...")
-        rc, out = await self.adb("shell", "pm", "clear", self.package)
-        if rc != 0 and self.root:
-            rc, out = await self.su(f"pm clear {shlex.quote(self.package)}")
+        self.write(f"clear   [b]{escape(pkg)}[/] (pm clear)...")
+        rc, out = await self.adb("shell", "pm", "clear", shlex.quote(pkg))
+        if (rc != 0 or "success" not in out.lower()) and self.root:
+            rc, out = await self.su(f"pm clear {shlex.quote(pkg)}")
         if rc == 0 and "success" in out.lower():
-            self.write(f"[dim]cleared app data for {escape(self.package)}")
+            self.write(f"[dim]cleared app data for {escape(pkg)}")
             return True
         self.fail(f"clear data failed: {out.strip() or 'failed'}")
         return False
@@ -3823,7 +5444,7 @@ class AndroidPanel(DevicePanel):
         # The value is greedy to the final bracket: getprop values legitimately
         # contain "]" and a value-side character class silently dropped them.
         self.props = {} if rc else dict(re.findall(r"^\[([^\]]+)\]: \[(.*)\]$",
-                                                  out, re.MULTILINE))
+                                                  out.replace("\r\n", "\n"), re.MULTILINE))
         if not self.props:
             self.fail(f"{last_line(out) or 'getprop said nothing'} for {self.serial}"
                        " — the device stopped answering adb; replug it, then r")
@@ -3854,11 +5475,17 @@ class AndroidPanel(DevicePanel):
         com.android.* are not what anything here is pointed at, and the ios
         side asks for the same half by leaving --all off.
         """
-        _, pkgs = await self.adb("shell", "pm", "list", "packages", "-3")
+        rc, pkgs = await self.adb("shell", "pm", "list", "packages", "-3")
         # is_package: what comes back is a path on this machine as soon as e
         # saves the apk under it.
-        self.packages = sorted(name for ln in pkgs.splitlines()
-                               if is_package(name := ln.strip().removeprefix("package:")))
+        if rc != 0:
+            self.packages = []
+        else:
+            self.packages = sorted(
+                name for ln in pkgs.splitlines()
+                if (line := ln.strip()).startswith("package:")
+                and is_package(name := line.removeprefix("package:"))
+            )
         if not self.packages:
             self.write("[yellow]no apps listed — check that adb reaches the device:"
                        f" {escape(last_line(pkgs)) or 'it said nothing'}")
@@ -3918,7 +5545,7 @@ class AndroidPanel(DevicePanel):
             return mine
         # `adb connect` puts the address in the serial itself; a cable does not.
         host, _, port = self.serial.rpartition(":")
-        return host if host and port.isdigit() else "usb"
+        return host if host and port.isascii() and port.isdigit() else "usb"
 
     async def system_info(self) -> None:
         """Dump what the device is, in one shell round trip."""
@@ -3953,8 +5580,9 @@ class AndroidPanel(DevicePanel):
                        "[yellow]com.google.android.art detected (frida issue #2958, #3639)[/]")
 
     async def install(self, path: str) -> tuple[int, str]:
-        self.write(f"[dim]$ adb install -r {path}")
-        rc, out = await self.adb("install", "-r", path, timeout=600)
+        p_safe = DeviceList._safe_path(path)
+        self.write(f"[dim]$ adb install -r {escape(p_safe)}")
+        rc, out = await self.adb("install", "-r", p_safe, timeout=600)
         # "Failure [...]" with an exit status of 0 is how most builds report a
         # refused install, so the status alone is not the answer.
         if rc == 0 and "Failure" in out:
@@ -3968,29 +5596,40 @@ class AndroidPanel(DevicePanel):
                     "  first — that removes the app's data too")
         return rc, out.strip() or ("adb install failed" if rc else "installed")
 
-    async def existing_exports(self, dest: str) -> list[Path]:
+    async def _apk_paths(self, pkg: str) -> tuple[int, str, list[str]]:
+        rc, out = await self.adb("shell", "pm", "path", shlex.quote(pkg))
+        paths = [
+            ln.strip().removeprefix("package:")
+            for ln in out.splitlines()
+            if ln.strip().startswith("package:")
+        ]
+        return rc, out, paths
+
+    async def existing_exports(self, dest: str, *, pkg: str | None = None) -> list[Path]:
         """Paths of any apk files that already exist in dest."""
-        _, out = await self.adb("shell", "pm", "path", self.package or "")
-        paths = [ln.strip().removeprefix("package:") for ln in out.splitlines()
-                 if ln.strip().startswith("package:")]
-        targets = [Path(dest) / f"{self.package}-{p.rsplit('/', 1)[-1]}" for p in paths]
+        pkg = pkg or self.package
+        if not pkg:
+            return []
+        _, _, paths = await self._apk_paths(pkg)
+        targets = [Path(dest) / f"{pkg}-{p.rsplit('/', 1)[-1]}" for p in paths]
         return [local for local in targets if local.exists()]
 
-    async def save_app(self, dest: str) -> None:
+    async def save_app(self, dest: str, *, pkg: str | None = None) -> None:
         """Pull the package's apk — base and every split — to the host.
 
         Named after the package rather than kept as base.apk: two packages
         pulled into the same directory both answer to that name.
         """
-        rc, out = await self.adb("shell", "pm", "path", self.package or "")
-        paths = [ln.strip().removeprefix("package:") for ln in out.splitlines()
-                 if ln.strip().startswith("package:")]
+        pkg = pkg or self.package
+        if not pkg:
+            return
+        rc, out, paths = await self._apk_paths(pkg)
         if rc != 0 or not paths:
             self.fail(out.strip()
-                      or f"{self.package}: no apk listed for it — pm path said nothing")
+                      or f"{pkg}: no apk listed for it — pm path said nothing")
             return
         for path in paths:
-            local = Path(dest) / f"{self.package}-{path.rsplit('/', 1)[-1]}"
+            local = Path(dest) / f"{pkg}-{path.rsplit('/', 1)[-1]}"
             rc, out = await self.pull(path, str(local))
             if rc == 0:
                 self.write(escape(out))
@@ -4015,12 +5654,13 @@ class AndroidPanel(DevicePanel):
         `su -p` keeps the session and the environment, so the prompt survives
         the switch to root; a su without `-p` falls back to its own prompt.
         """
-        here = self.props.get("ro.product.device") or self.serial
+        here = re.sub(r"[^A-Za-z0-9_.-]", "_",
+                      self.props.get("ro.product.device") or self.serial)
         # Quoted rather than dropped between quotes: the codename is whatever
         # the ROM put in the prop, and an apostrophe in it closed the string.
         prompt = shlex.quote(f"{here}:$PWD {'#' if self.root else '$'} ")
-        script = f"ENV= PS1={prompt} "
-        script += "su -p || su" if self.root else "exec sh"
+        tail = "su -p -c true 2>/dev/null && exec su -p || exec su" if self.root else "exec sh"
+        script = f"export ENV= PS1={prompt}; {tail}"
         # The PS1 plumbing is ours, not something the user asked for: the log
         # and the pane title say what this is, not how it is set up.
         return (["adb", "-s", self.serial, "shell", "-t", script],
@@ -4041,18 +5681,25 @@ class AndroidPanel(DevicePanel):
         return args
 
     async def app_pid(self) -> str | None:
-        _, out = await self.adb("shell", "pidof", self.package or "")
-        return next((tok for tok in out.split() if tok.isdigit()), None)
+        if not self.package:
+            return None
+        rc, out = await self.adb("shell", "pidof", shlex.quote(self.package))
+        if rc != 0:
+            return None
+        return next((tok for tok in out.split() if tok.isascii() and tok.isdigit()), None)
 
     async def launch_app(self) -> bool:
         # monkey answers "No activities found to run" for an app whose
         # launcher activity is absent or disabled, and exits 0 either way — so
         # what it said is the only thing to read, and the sentence is the
         # difference between "would not start" and knowing why it would not.
-        _, out = await self.adb("shell", "monkey", "-p", self.package or "",
-                                "-c", "android.intent.category.LAUNCHER", "1")
-        if "No activities found" in out or "monkey aborted" in out:
-            self.write(f"[yellow]{escape(last_line(out)[:120])}")
+        if not self.package:
+            return False
+        rc, out = await self.adb("shell", "monkey", "-p", shlex.quote(self.package),
+                                 "-c", "android.intent.category.LAUNCHER", "1")
+        low = out.lower()
+        if rc != 0 or "no activities found" in low or "monkey aborted" in low:
+            self.write(f"[yellow]{escape(last_line(out)[:120] or f'monkey exited {rc}')}")
             return False
         return True
 
@@ -4141,8 +5788,10 @@ class IosPanel(DevicePanel):
         # Whether a refused password has already been reported: like the
         # tunnel, this is asked for every three seconds and must be said once.
         self.master_said = False
+        self._conn_gen = 0
         # /var/jb on a rootless jailbreak, where nothing lives where it used to.
         self.jb = ""
+        self._ssh_fallback_dir: Path | None = None
 
     @property
     def server_path(self) -> str:            # type: ignore[override]
@@ -4165,15 +5814,53 @@ class IosPanel(DevicePanel):
 
     # ------------------------------------------------------------------- ssh
 
+    @property
+    def _bracketed_host(self) -> str:
+        return f"[{self.ssh_host}]" if ":" in self.ssh_host else self.ssh_host
+
+    @staticmethod
+    def _verified_sock_dir(d: Path) -> Path | None:
+        try:
+            with contextlib.suppress(FileExistsError):
+                d.mkdir(mode=0o700)
+            st = d.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                return None
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                os.chmod(d, 0o700)
+                if stat.S_IMODE(d.lstat().st_mode) & 0o077:
+                    return None
+            return d
+        except OSError:
+            return None
+
+    @staticmethod
+    def _ssh_control_opt(cp: str) -> str:
+        if any(ch.isspace() or ch in "%\"'\\" for ch in cp):
+            escaped = cp.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+            return f'ControlPath="{escaped}"'
+        return f"ControlPath={cp}"
+
     def control_path(self) -> str:
-        # The uid is in the name: /tmp is shared, and a socket belonging to
-        # someone else is a permission error ssh reports as a failed connection.
-        # The host is in it too: down the tunnel the port alone is unique, but
-        # two phones reached over the network are both port 22, and they would
-        # otherwise share one socket — and open_master clears the socket it is
-        # about to use.
-        return str(Path(tempfile.gettempdir())
-                   / f"moabile-{os.getuid()}-{self.ssh_host}-{self.ssh_port}")
+        # Per-user 0700 dir keeps other local users from squatting on the socket.
+        # OpenSSH appends a 17-byte suffix; sun_path is 104B on macOS (108B Linux).
+        uid = os.getuid()
+        raw_base = tempfile.gettempdir()
+        base = Path(raw_base)
+        if (
+            any(ch.isspace() or ch in "%\"'\\" for ch in raw_base)
+            or len(str(base / f"moabile-{uid}" / ("0" * 16))) > 84
+        ) and Path("/tmp").is_dir():
+            base = Path("/tmp")
+        sock_dir = self._verified_sock_dir(base / f"moabile-{uid}")
+        if sock_dir is None:
+            if self._ssh_fallback_dir is None:
+                self._ssh_fallback_dir = Path(tempfile.mkdtemp(prefix="m-", dir=str(base)))
+            sock_dir = self._ssh_fallback_dir
+        digest = hashlib.blake2s(
+            f"{self.ssh_user}@{self.ssh_host}:{self.ssh_port}".encode(), digest_size=8,
+        ).hexdigest()
+        return str(sock_dir / digest)
 
     def ssh_argv(self, *args: str, batch: bool = True) -> list[str]:
         """ssh to this device, over the master where there is one.
@@ -4184,18 +5871,21 @@ class IosPanel(DevicePanel):
         socket, has nothing to answer, and must fail rather than sit on a
         prompt nobody is watching.
         """
-        opts = ["-p", str(self.ssh_port), *(SSH_OPTS if batch else SSH_LOUD_OPTS),
-                "-o", "ControlMaster=auto",
-                "-o", f"ControlPath={self.control_path()}"]
-        # ControlPersist is what backgrounds a master, and the master here is a
-        # process of ours we watch: told to persist, ssh forks the moment it has
-        # authenticated and the process we are holding exits with nothing to say
-        # — which open_master could only read as a refused password, so the
-        # panel asked for one every single time it opened. Explicitly `no`
-        # rather than merely left out: a ControlPersist in the user's own
-        # ssh_config backgrounds it just the same.
-        opts += (["-o", "BatchMode=yes", "-o", "ControlPersist=30"] if batch
-                 else [*SSH_PASSWORD_OPTS, "-o", "ControlPersist=no"])
+        cp_opt = self._ssh_control_opt(self.control_path())
+        if batch:
+            opts = ["-p", str(self.ssh_port), *SSH_OPTS,
+                    "-o", "ControlMaster=no", "-o", cp_opt,
+                    "-o", "BatchMode=yes"]
+        else:
+            # ControlPersist is what backgrounds a master, and the master here is
+            # a process of ours we watch: told to persist, ssh forks the moment
+            # it has authenticated and the process we are holding exits — which
+            # open_master could only read as a refused password. Keepalives detect
+            # half-open WiFi drops so polls do not stall indefinitely.
+            opts = ["-p", str(self.ssh_port), *SSH_LOUD_OPTS,
+                    "-o", "ControlMaster=no",
+                    "-o", cp_opt, *SSH_PASSWORD_OPTS, "-o", "ControlPersist=no",
+                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
         return ["ssh", *opts, f"{self.ssh_user}@{self.ssh_host}", *args]
 
     async def master_alive(self) -> bool:
@@ -4237,16 +5927,25 @@ class IosPanel(DevicePanel):
         never stored; when the phone's was changed, whoever is at the keyboard
         is asked once and the answer lives in memory until the panel closes.
         """
-        if not await self.tunnel_up():
+        if not self.still_attached:
             return False
         # poll(), not `ssh -O check`: the socket exists exactly as long as the
         # process holding it does, and a fork per device command is not worth
         # asking a second time.
-        if self.master and self.master.poll() is None:
+        if (self.master and self.master.poll() is None
+                and (self.ssh_host != "127.0.0.1"
+                     or (self.tunnel and self.tunnel.poll() is None))):
             return True
         if self.master_said:      # asked already and refused: do not ask every poll
             return False
         async with self.master_lock:
+            if not self.still_attached:
+                return False
+            gen = self._conn_gen
+            if not await self.tunnel_up():
+                return False
+            if not self.still_attached or gen != self._conn_gen:
+                return False
             # Someone else may have opened it, or already been refused, while
             # this call waited its turn — recheck both before asking again.
             if self.master and self.master.poll() is None:
@@ -4254,8 +5953,13 @@ class IosPanel(DevicePanel):
             if self.master_said:
                 return False
             if not (said := await self.open_master(self.password)):
+                if not self.still_attached or gen != self._conn_gen:
+                    await self.drop_master()
+                    return False
                 self.master_said = False
                 return True
+            if not self.still_attached or gen != self._conn_gen:
+                return False
             if self.is_connection_error(said):
                 self.master_said = True
                 self.fail(f"ssh: {said[:120]}")
@@ -4269,18 +5973,39 @@ class IosPanel(DevicePanel):
             typed = await self.mob.push_screen_wait(AskScreen(
                 f"password for {self.ssh_user}@{self.ssh_host}", "",
                 f"{said[:90]} — kept in memory only, never written to disk", secret=True))
-            if not (typed := (typed or "").strip()):
+            if not self.still_attached or gen != self._conn_gen:
+                return False
+            if not typed:
                 self.master_said = True
                 self.write("[yellow]no password given — [b]u[/] sets the login and asks again")
                 return False
             if said := await self.open_master(typed):
+                if not self.still_attached or gen != self._conn_gen:
+                    return False
                 self.master_said = True
                 self.fail(f"ssh: {said[:120]}")
                 if self.is_connection_error(said):
                     self.show_openssh_help()
                 return False
+            if not self.still_attached or gen != self._conn_gen:
+                await self.drop_master()
+                return False
             self.password, self.master_said = typed, False
             return True
+
+    def _drain_master(self, fd: int | None = None) -> None:
+        target = self.master_fd if fd is None else fd
+        if target is not None and target == self.master_fd:
+            try:
+                if os.read(target, 65536):
+                    return
+            except BlockingIOError:
+                return
+            except OSError:
+                pass
+        if target is not None:
+            with contextlib.suppress(RuntimeError, ValueError, OSError):
+                asyncio.get_running_loop().remove_reader(target)
 
     async def open_master(self, password: str) -> str:
         """Open the master on a pty of its own, typing password at its prompt.
@@ -4291,16 +6016,20 @@ class IosPanel(DevicePanel):
         straight down it rather than onto a command line where `ps` would show
         it. Returns "" when the master is up, or what ssh said when it is not.
         """
-        self.drop_master()
+        gen = self._conn_gen
+        await self.drop_master()
         # ssh unlinks its control socket when it is asked to close and not when
         # it is killed, so a crash, a SIGKILL or an older build leaves the file
         # behind — and `-M` will not reuse one it finds: "ControlSocket ...
         # already exists, disabling multiplexing", after which the master is
         # not a master, nothing can ride it, and the panel asks for a password
         # again on every open. Ask a live one to go; unlink what is left.
-        if Path(self.control_path()).exists():
+        sock = Path(self.control_path())
+        if sock.exists() or sock.is_symlink():
             await sh(*self.ssh_argv("-O", "exit"), timeout=5)
-            Path(self.control_path()).unlink(missing_ok=True)
+            sock.unlink(missing_ok=True)
+        if gen != self._conn_gen or not self.still_attached:
+            return "ssh cancelled"
         argv = self.ssh_argv("-M", "-N", batch=False)
         try:
             # A controlling terminal, which is where ssh insists on reading a
@@ -4312,7 +6041,7 @@ class IosPanel(DevicePanel):
         except OSError as exc:
             return f"ssh: {exc.strerror or exc}"
         os.set_blocking(primary, False)
-        said, asked, was_off, seen = "", 0, False, -1
+        said, asked, was_off, seen, sent_tick = "", 0, False, -1, -1
 
         def drain() -> None:
             """Read whatever ssh has said, with the password taken back out.
@@ -4326,35 +6055,45 @@ class IosPanel(DevicePanel):
             svg of the screen.
             """
             nonlocal said
-            with contextlib.suppress(OSError):
-                said += os.read(primary, 65536).decode(errors="replace")
-            if password:
+            while True:
+                try:
+                    chunk = os.read(primary, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                said += chunk.decode(errors="replace")
+            if len(said) > 65536:
+                said = said[-65536:]
+            if asked and password:
                 said = said.replace(password, "***")
 
         try:
             for tick in range(SSH_MASTER_TICKS):
                 await asyncio.sleep(0.1)
+                if gen != self._conn_gen:
+                    return "ssh cancelled"
                 drain()
                 if seen < 0 and re.search(SSH_PROMPT, said, re.IGNORECASE):
                     seen = tick
-                # Echo going off is ssh saying it is ready to be told a secret,
-                # and waiting for that instead of answering the question the
-                # instant it appears is the whole difference between this
-                # working and not: ssh prints the prompt first and puts the
-                # terminal into its reading mode a moment later, and that
-                # switch throws away anything typed in between — so the
-                # password went nowhere and the connection died unexplained.
-                # The second clause is the way out on a platform where the
-                # setting cannot be read back: answer a second after the
-                # prompt, which no terminal is slower than.
                 off = echo_off(primary)
-                if (off and not was_off) or (0 <= seen <= tick - 10 and not asked):
+                reprompt = (
+                    asked > 0
+                    and 0 <= seen <= tick - 10
+                    and (
+                        seen > sent_tick + 2
+                        or bool(re.search(
+                            r"denied|again|incorrect|invalid|failed", said, re.IGNORECASE,
+                        ))
+                    )
+                )
+                if (off and not was_off) or (0 <= seen <= tick - 10 and not asked) or reprompt:
                     asked += 1
                     if asked > 1:          # asked again: the one we gave is wrong
                         return last_line(said) or "the password was refused"
                     with contextlib.suppress(OSError):
                         os.write(primary, password.encode() + b"\r")
-                    said, seen = "", -1
+                    said, seen, sent_tick = "", -1, tick
                 was_off = off
                 if proc.poll() is not None:
                     # Drain first: ssh says why on its way out, and reporting
@@ -4370,35 +6109,49 @@ class IosPanel(DevicePanel):
                         last += " KbdInteractiveAuthentication in sshd_config"
                     return last
                 if asked and tick % 5 == 0 and await self.master_alive():
+                    if gen != self._conn_gen:
+                        return "ssh cancelled"
                     # Only now: a refused ssh sits there re-prompting, alive but
                     # carrying nothing, and taking that for the master is how a
                     # wrong password came back as a working connection.
                     self.master, self.master_fd = proc, primary
+                    with contextlib.suppress(RuntimeError, ValueError, OSError):
+                        asyncio.get_running_loop().add_reader(primary, self._drain_master, primary)
                     return ""
             return last_line(said)[:120] or "ssh did not answer"
         finally:
             if self.master is not proc:
-                os.close(primary)
-                reap(proc)
+                with contextlib.suppress(OSError):
+                    os.close(primary)
+                await asyncio.to_thread(_reap_force, proc)
 
-    def drop_master(self) -> None:
+    async def drop_master(self) -> None:
         """Close the multiplexed connection, so the next one authenticates again."""
-        reap(self.master)
+        proc, self.master = self.master, None
         if self.master_fd is not None:
+            with contextlib.suppress(RuntimeError, ValueError, OSError):
+                asyncio.get_running_loop().remove_reader(self.master_fd)
             with contextlib.suppress(OSError):
                 os.close(self.master_fd)
             self.master_fd = None
-        self.master = None
+        if proc is not None:
+            await asyncio.to_thread(_reap_force, proc)
 
     async def tunnel_up(self) -> bool:
         """Make sure iproxy is forwarding a local port to port 22 on the phone."""
+        if not self.still_attached:
+            return False
         if self.ssh_host != "127.0.0.1":       # reached over the network instead
             return True
         if self.tunnel and self.tunnel.poll() is None:
             return True
         if not self.pick_port():
             return False
+        gen = self._conn_gen
+        await self.drop_master()
         argv = await iproxy_argv(self.ssh_port, self.serial)
+        if not self.still_attached or gen != self._conn_gen:
+            return False
         try:
             # Popen, not create_subprocess_exec: the tunnel outlives this call
             # and is only ever polled and terminated, so an awaitable handle
@@ -4410,40 +6163,56 @@ class IosPanel(DevicePanel):
             )
         except OSError as exc:
             return self.no_tunnel(f"iproxy: {exc.strerror or exc}")
-        # Half a second for a refused iproxy to fall over — it binds its port
-        # before it has anything to say about the phone, so the bind alone is
-        # not proof it will stay up.
-        await asyncio.sleep(0.5)
-        # Then wait for it to be listening, which is the only signal it gives
-        # that it is up; it has to be, before the first ssh. Waiting for the
-        # signal rather than for the clock alone is what makes this right on a
-        # loaded machine, where half a second was not always enough for a
-        # refused iproxy to have exited yet and the tunnel was called up.
-        # port_listening, not port_free: see it for why this one connects.
-        for _ in range(TUNNEL_TICKS):
-            if tunnel.poll() is not None or port_listening(self.ssh_port):
-                break
-            await asyncio.sleep(0.1)
-        else:
-            # Never bound and never exited either: reported as up before this
-            # check, ssh then failed against a port nothing was listening on
-            # yet, with an error that named the wrong end of the problem.
+        try:
+            # Half a second for a refused iproxy to fall over — it binds its port
+            # before it has anything to say about the phone, so the bind alone is
+            # not proof it will stay up.
+            await asyncio.sleep(0.5)
+            # Then wait for it to be listening, which is the only signal it gives
+            # that it is up; it has to be, before the first ssh. Waiting for the
+            # signal rather than for the clock alone is what makes this right on a
+            # loaded machine, where half a second was not always enough for a
+            # refused iproxy to have exited yet and the tunnel was called up.
+            # port_listening, not port_free: see it for why this one connects.
+            for _ in range(TUNNEL_TICKS):
+                if (
+                    not self.still_attached
+                    or gen != self._conn_gen
+                    or tunnel.poll() is not None
+                    or port_listening(self.ssh_port)
+                ):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                # Never bound and never exited either: reported as up before this
+                # check, ssh then failed against a port nothing was listening on
+                # yet, with an error that named the wrong end of the problem.
+                was_ours = self.tunnel is tunnel
+                if was_ours:
+                    self.tunnel = None
+                await asyncio.to_thread(_reap_force, tunnel)
+                if was_ours and self.still_attached and gen == self._conn_gen:
+                    return self.no_tunnel(f"iproxy did not start listening on port"
+                                          f" {self.ssh_port} in time")
+                return False
+            if not self.still_attached or self.tunnel is not tunnel or gen != self._conn_gen:
+                if self.tunnel is tunnel:
+                    self.tunnel = None
+                await asyncio.to_thread(_reap_force, tunnel)
+                return False
+            if tunnel.poll() is not None:
+                self.tunnel = None
+                # The port was free a moment ago, so this is the phone, not the
+                # port: usbmux refuses a device it has no pairing record for.
+                return self.no_tunnel(f"iproxy exited at once on port {self.ssh_port}"
+                                      " — unlock the phone and accept the trust dialog, then r")
+        except BaseException:
             if self.tunnel is tunnel:
-                return self.no_tunnel(f"iproxy did not start listening on port"
-                                      f" {self.ssh_port} in time")
-            return False
-        # The local, and then whether it is still the panel's: a login changed
-        # with u or a panel closed while this waited, and drop_tunnel terminated
-        # this very process and put None in its place. Reaching into
-        # self.tunnel here took the worker down with an AttributeError, and
-        # reporting the terminate below blamed the phone for it.
-        if self.tunnel is not tunnel:
-            return False
-        if tunnel.poll() is not None:
-            # The port was free a moment ago, so this is the phone, not the
-            # port: usbmux refuses a device it has no pairing record for.
-            return self.no_tunnel(f"iproxy exited at once on port {self.ssh_port}"
-                                  " — unlock the phone and accept the trust dialog, then r")
+                self.tunnel = None
+            safe_killpg(getattr(tunnel, "pid", None), signal.SIGKILL, own_group=True)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                tunnel.wait(timeout=1)
+            raise
         # The command line once per port, not once per tunnel: a tunnel that
         # comes up and then dies is started again by the very next poll, and
         # logging each of those put a line in the panel every three seconds for
@@ -4525,29 +6294,24 @@ class IosPanel(DevicePanel):
         return (f"{IOS_PATH}sudo -S -p '' sh -c {shlex.quote(IOS_PATH + script)}",
                 self.password.encode() + b"\n")
 
-    async def scp(self, source: str, dest: str) -> tuple[int, str]:
-        """scp with the tunnel's port and the same options ssh gets.
-
-        -r throughout: an app bundle is a directory, and scp of a single file
-        does not mind being told it may recurse.
-        """
+    async def copy_in(self, local: str, remote: str) -> tuple[int, str]:
+        """scp with the tunnel's port and the same options ssh gets."""
         if not await self.master_up():
             return self.no_connection()
+        dest = f"{self.ssh_user}@{self._bracketed_host}:{remote}"
         argv = ["scp", "-r", "-P", str(self.ssh_port), *SSH_OPTS,
-                "-o", "BatchMode=yes", "-o", f"ControlPath={self.control_path()}",
-                source, dest]
-        self.write(f"[dim]$ {shlex.join(argv)}")
-        return await sh(*argv, timeout=600)
-
-    async def copy_in(self, local: str, remote: str) -> tuple[int, str]:
-        rc, out = await self.scp(local, f"{self.ssh_user}@{self.ssh_host}:{remote}")
+                "-o", "ControlMaster=no", "-o", "BatchMode=yes",
+                "-o", self._ssh_control_opt(self.control_path()),
+                "--", local, dest]
+        self.write(f"[dim]$ {escape(shlex.join(argv))}")
+        rc, out = await sh(*argv, timeout=600)
         return rc, out.strip() or ("scp failed" if rc else f"{local} -> {remote}")
 
     @property
     def can_stage(self) -> bool:
         # scp runs as the login user, so as mobile it cannot write where
         # frida-server has to go; sudo is what moves it there.
-        return self.ssh_user != "root"
+        return self.root and self.ssh_user != "root"
 
     async def pull(self, remote: str, local: str) -> tuple[int, str]:
         """Stream it out as a tar rather than copying it file by file.
@@ -4563,18 +6327,26 @@ class IosPanel(DevicePanel):
         `local` is the directory it unpacks into, which is what both callers
         have and what scp was being handed anyway.
         """
+        parent, _, name = remote.rstrip("/").rpartition("/")
+        if not name or name in (".", ".."):
+            return 1, "invalid path"
         if not await self.master_up():
             return self.no_connection()
-        parent, _, name = remote.rstrip("/").rpartition("/")
+        safe_name = DeviceList._safe_path(name)
         script, feed = self.as_root(
-            f"tar cf - -C {shlex.quote(parent or '/')} {shlex.quote(name)}")
-        # An ssh that fails sends no archive, and tar exits non-zero on the
-        # empty stream — so the pipeline still reports the failure, with what
-        # ssh said about it folded into the output.
-        pipe = f"{shlex.join(self.ssh_argv(script))} | tar xf - -C {shlex.quote(local)}"
-        self.write(f"[dim]$ ssh … tar cf - {escape(name)} | tar xf - -C {escape(local)}")
-        rc, out = await sh("sh", "-c", pipe, timeout=600, feed=feed)
-        return rc, out.strip() or ("pull failed" if rc else f"{remote} -> {local}")
+            f"tar cf - -C {shlex.quote(parent or '/')} {shlex.quote(safe_name)}")
+        holder: list[subprocess.Popen[bytes]] = []
+        self.write(f"[dim]$ ssh … tar cf - {escape(name)} -> {escape(local)}")
+        try:
+            rc, out = await asyncio.to_thread(
+                _pull_tar_stream, self.ssh_argv(script), feed, Path(local), 600, holder,
+            )
+        except BaseException:
+            if holder:
+                safe_killpg(holder[0].pid, signal.SIGKILL, own_group=True)
+                _reap_force(holder[0])
+            raise
+        return rc, out or ("pull failed" if rc else f"{remote} -> {local}")
 
     async def shutdown(self) -> None:
         await super().shutdown()
@@ -4588,12 +6360,18 @@ class IosPanel(DevicePanel):
         whether the panel is closing or the login it was opened for has just
         changed.
         """
+        self._conn_gen += 1
         if self.ssh_port:
             await sh(*self.ssh_argv("-O", "exit"), timeout=5)
-        self.drop_master()
+        await self.drop_master()
         self._tunnel_shown = 0          # the next one is a new tunnel, and news
-        reap(self.tunnel)
+        tunnel = self.tunnel
         self.tunnel = None
+        if tunnel is not None:
+            await asyncio.to_thread(_reap_force, tunnel)
+        if self._ssh_fallback_dir is not None:
+            await asyncio.to_thread(shutil.rmtree, self._ssh_fallback_dir, ignore_errors=True)
+            self._ssh_fallback_dir = None
 
     # ------------------------------------------------------------- the device
 
@@ -4606,7 +6384,8 @@ class IosPanel(DevicePanel):
         #
         # Escaped where it is shown: a device name is whatever its owner typed,
         # and Static.update() has no fallback for markup it cannot parse.
-        self.props = {} if rc else dict(re.findall(r"^([\w.]+): (.*)$", out, re.MULTILINE))
+        self.props = {} if rc else dict(re.findall(r"^([\w.]+): (.*)$",
+                                                  out.replace("\r\n", "\n"), re.MULTILINE))
         if not self.props:
             self.fail(f"{last_line(out) or 'ideviceinfo said nothing'} for {self.serial}"
                       " — accept the trust dialog on the phone, then r")
@@ -4688,21 +6467,39 @@ class IosPanel(DevicePanel):
             if (path := row.get("Path", "")).startswith("/"):
                 self.bundles[ident] = path
         self.packages = sorted(found)
+        self._proc_for = None
+        self.proc_bundle = ""
+        self.proc_name = ""
+        if self.package:
+            self.proc_bundle = self.bundles.get(self.package) or ""
+            if executable := self.executables.get(self.package):
+                self.proc_name = executable
+                if self.proc_bundle:
+                    self._proc_for = self.package
+            elif self.proc_bundle:
+                self.proc_name = self.proc_bundle.rsplit("/", 1)[-1].removesuffix(".app")
+                self._proc_for = self.package
         if not found:
             self.write("[yellow]no apps listed — check that ideviceinstaller reaches"
                        f" the phone: {escape(last_line(out)) or 'it said nothing'}")
 
     async def stats(self) -> dict[str, str]:
+        if self.master_lock.locked():
+            return {"batt": self._batt, "load": "?", "mem": "?",
+                    "ip": "?", "frida": "", "pid": "-"}
         # The battery comes over usbmux, so it is there even with ssh down —
         # but it is a fresh connection to the phone every time, for a number
         # that moves by the minute. Asked once every BATTERY_TICKS polls and
         # kept in between, which is the difference between one round trip per
         # three seconds and one per half minute.
         if self._batt_due <= 0:
-            _, batt = await sh("ideviceinfo", "-u", self.serial, "-q",
-                               "com.apple.mobile.battery",
-                               "-k", "BatteryCurrentCapacity", timeout=10)
-            self._batt = next((tok for tok in batt.split() if tok.isdigit()), "?")
+            rc, batt = await sh("ideviceinfo", "-u", self.serial, "-q",
+                                "com.apple.mobile.battery",
+                                "-k", "BatteryCurrentCapacity", timeout=10)
+            self._batt = (
+                next((tok for tok in batt.split() if tok.isascii() and tok.isdigit()), "?")
+                if rc == 0 else "?"
+            )
             self._batt_due = BATTERY_TICKS
         self._batt_due -= 1
         # The marker with nothing behind it once the phone has said it has
@@ -4710,8 +6507,11 @@ class IosPanel(DevicePanel):
         # phone every three seconds, and the section still has to be there —
         # its absence is what tells address() the batch never ran at all.
         probe = ("echo @ip;" if self._no_ip_tool else
-                 "echo @ip; ipconfig getifaddr en0 || ifconfig -a"
-                 " || scutil --nwi || netstat -in;")
+                 "echo @ip; (ipconfig getifaddr en0 || ifconfig -a"
+                 " || scutil --nwi || netstat -in) 2>/dev/null"
+                 " || (command -v ipconfig || command -v ifconfig"
+                 " || command -v scutil || command -v netstat) >/dev/null 2>&1"
+                 " || echo @no_ip_tool;")
         batch = ("echo @load; sysctl -n vm.loadavg;"
                  "echo @mem; sysctl -n hw.memsize; vm_stat;"
                  # Four tries in that probe, because none of them is on
@@ -4757,7 +6557,7 @@ class IosPanel(DevicePanel):
         # The phone's own answer: any address but the loopback, out of a bare
         # ipconfig line, a whole ifconfig dump, scutil's summary or netstat's
         # table.
-        mine = first(s, "ip", r"\b(?!127\.)(\d{1,3}(?:\.\d{1,3}){3})\b")
+        mine = first(s, "ip", r"(?<![./\d])(?!127\.|0\.|255\.)(\d{1,3}(?:\.\d{1,3}){3})(?![./\d])")
         said = " ".join(ln.strip() for ln in s.get("ip", []) if ln.strip())
         # A phone either has one of those commands or it does not, so once it
         # has said which, the answer is kept for as long as the panel is open —
@@ -4770,7 +6570,7 @@ class IosPanel(DevicePanel):
         # next even though the phone does not — and reading each poll on its
         # own put this line in the log every few seconds and flickered the row
         # between an address and `usb`.
-        if not_there(said):
+        if "no_ip_tool" in s or not_there(said):
             self._no_ip_tool = True
         if mine:
             self._no_ip_tool = False
@@ -4833,18 +6633,24 @@ class IosPanel(DevicePanel):
         fine once when the app is picked, hopeless in a poll that runs every
         three seconds.
         """
-        self._proc_for = self.package or ""
-        self.proc_bundle = self.bundles.get(self.package or "") or ""
-        if not self.proc_bundle and self.package:
-            self.proc_bundle = await self.bundle_dir()
-        if executable := self.executables.get(self.package or ""):
+        pkg = self.package or ""
+        self._proc_for = None
+        self.proc_name = ""
+        self.proc_bundle = self.bundles.get(pkg) or ""
+        if not self.proc_bundle and pkg:
+            found_bundle = await self.bundle_dir(pkg=pkg)
+            if (self.package or "") != pkg:
+                return
+            self.proc_bundle = found_bundle
+        if executable := self.executables.get(pkg):
             self.proc_name = executable
         elif self.proc_bundle:
             self.proc_name = self.proc_bundle.rsplit("/", 1)[-1].removesuffix(".app")
         else:
             self.proc_name = ""
-        if self.package and not self.proc_name:
-            self.write(f"[yellow]{escape(self.package)}: no bundle on this phone"
+        self._proc_for = pkg
+        if pkg and not self.proc_name:
+            self.write(f"[yellow]{escape(pkg)}: no bundle on this phone"
                        " — no pid and no log filter; pick it again to look once more")
 
     async def system_info(self) -> None:
@@ -4888,9 +6694,10 @@ class IosPanel(DevicePanel):
                 " — u sets which account to log in as; mobile needs sudo on the phone")
 
     async def install(self, path: str) -> tuple[int, str]:
-        args = ["ideviceinstaller", "-u", self.serial,
-                *(["install", path] if await installer_takes_commands() else ["-i", path])]
-        self.write(f"[dim]$ {shlex.join(args)}")
+        safe_path = DeviceList._safe_path(path)
+        verb = ["install", safe_path] if await installer_takes_commands() else ["-i", safe_path]
+        args = ["ideviceinstaller", "-u", self.serial, *verb]
+        self.write(f"[dim]$ {escape(shlex.join(args))}")
         rc, out = await sh(*args, timeout=900)
         # ideviceinstaller says "Install: Complete" and means it; anything else
         # with a zero status is a refusal it printed on the way out.
@@ -4908,12 +6715,13 @@ class IosPanel(DevicePanel):
                     " never does; AppSync Unified installs it anyway")
         return rc, out.strip() or ("ideviceinstaller failed" if rc else "installed")
 
-    async def existing_exports(self, dest: str) -> list[Path]:
+    async def existing_exports(self, dest: str, *, pkg: str | None = None) -> list[Path]:
         """Paths of any ipa files that already exist in dest."""
-        ipa = Path(dest) / f"{self.package or 'app'}.ipa"
+        target_pkg = pkg or self.package
+        ipa = Path(dest) / f"{target_pkg or 'app'}.ipa"
         return [ipa] if ipa.exists() else []
 
-    async def save_app(self, dest: str) -> None:
+    async def save_app(self, dest: str, *, pkg: str | None = None) -> None:
         """Copy the installed bundle off the phone and repack it as an ipa.
 
         An ipa is a zip with the bundle under Payload/, which is why the copy
@@ -4922,8 +6730,9 @@ class IosPanel(DevicePanel):
         inside is still FairPlay-encrypted unless the app was decrypted on the
         device, which is what frida-ios-dump and bagbak are for.
         """
-        if not (bundle := await self.bundle_dir()):
-            self.fail(f"{self.package}: no bundle on this phone under"
+        target_pkg = pkg or self.package
+        if not (bundle := await self.bundle_dir(pkg=target_pkg)):
+            self.fail(f"{target_pkg}: no bundle on this phone under"
                       " /var/containers/Bundle/Application or /Applications")
             return
         try:
@@ -4931,30 +6740,37 @@ class IosPanel(DevicePanel):
             payload = staged / "Payload"
             payload.mkdir()
         except OSError as exc:              # no room, or nowhere to write
-            self.fail(f"nowhere to stage {self.package}: {exc.strerror or exc}")
+            self.fail(f"nowhere to stage {target_pkg}: {exc.strerror or exc}")
             return
         try:
             rc, out = await self.pull(bundle, str(payload))
             if rc != 0:
                 self.fail(out)
                 return
-            base = str(Path(dest) / (self.package or "app"))
-            ipa = Path(f"{base}.ipa")
-            self.write(f"zip     {escape(bundle)} -> [b]{ipa}[/]")
+            ipa = Path(dest) / f"{target_pkg or 'app'}.ipa"
+            tmp_zip: Path | None = None
+            self.write(f"zip     {escape(bundle)} -> [b]{escape(str(ipa))}[/]")
             try:
                 # In a thread: zipping a few hundred megabytes on the event
                 # loop freezes every panel until it finishes. Beside the
                 # destination rather than in /tmp, so the rename below stays
                 # on one filesystem and cannot half-copy.
-                zipped = await asyncio.to_thread(shutil.make_archive, base, "zip", str(staged))
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{target_pkg or 'app'}-", suffix=".zip", dir=dest,
+                )
+                os.close(fd)
+                tmp_zip = Path(tmp_name)
+                await asyncio.to_thread(_zip_dir_preserving_symlinks, staged, tmp_zip)
+                tmp_zip.replace(ipa)
             except OSError as exc:              # no room, or nowhere to write
                 # Half an archive in the directory the user picked is worse
                 # than none: it looks like an ipa and is not one.
-                Path(f"{base}.zip").unlink(missing_ok=True)
-                self.fail(f"{base}.zip: {exc.strerror or exc}")
+                self.fail(f"{tmp_zip or dest}: {exc.strerror or exc}")
                 return
-            Path(zipped).replace(ipa)
-            self.write(f"saved   {ipa} ({ipa.stat().st_size // 1024} KiB)"
+            finally:
+                if tmp_zip is not None:
+                    tmp_zip.unlink(missing_ok=True)
+            self.write(f"saved   {escape(str(ipa))} ({ipa.stat().st_size // 1024} KiB)"
                        " [dim]— binary still encrypted unless the app was decrypted[/]")
         finally:
             # In a thread like the zip above: a staged bundle is the whole app,
@@ -4969,7 +6785,12 @@ class IosPanel(DevicePanel):
         first so there is normally nothing to answer, but if it could not be
         opened this is the one place a prompt can still be typed into.
         """
-        await self.master_up()
+        if not await self.master_up() and self.ssh_host == "127.0.0.1":
+            async with self.master_lock:
+                if not await self.tunnel_up():
+                    return [], ""
+        if self.ssh_port <= 0:
+            return [], ""
         return (self.ssh_argv(batch=False),
                 f"ssh -p {self.ssh_port} {self.ssh_user}@{self.ssh_host}")
 
@@ -4982,33 +6803,37 @@ class IosPanel(DevicePanel):
         the password opens one connection, the rest ride it, and sudo covers
         what mobile cannot reach on its own.
         """
-        was = f"{self.ssh_user}@{self.ssh_host}:{self.ssh_port or IOS_SSH_PORT}"
+        was = f"{self.ssh_user}@{self._bracketed_host}:{self.ssh_port or IOS_SSH_PORT}"
         answer = await self.mob.push_screen_wait(AskScreen(
             f"ssh login for {self.serial}", was,
             "user@host:port — 127.0.0.1 goes down the usb tunnel, any other host over"
             " the network. mobile is the account most jailbreaks leave open; root"
             " is usually refused, and sudo covers the difference."))
-        if not (answer := (answer or "").strip()):
+        if not (answer := (answer or "").strip()) or not self.still_attached:
             return
         user, _, rest = answer.partition("@")
         host, _, port = rest.rpartition(":")
-        # No slash anywhere in it: the host goes into the name of the control
-        # socket under the temporary directory, and one with a slash in it is
-        # a path that does not exist — which ssh reports as a connection that
-        # failed rather than as the address being nonsense.
-        if not (user and host and port.isdigit()) or "/" in answer:
+        valid_user = bool(re.fullmatch(r"[A-Za-z0-9._-]+", user)) and not user.startswith("-")
+        parsed_host = _parse_ssh_host(host)
+        valid_port = port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+        if not (valid_user and parsed_host and valid_port):
             self.fail(f"{answer}: expected user@host:port")
             return
         # The tunnel and the multiplexed master belong to the old login.
-        await self.drop_tunnel()
-        self.ssh_user, self.ssh_host, self.ssh_port = user, host, int(port)
-        who_login = escape(f"{self.ssh_user}@{self.ssh_host}:{self.ssh_port}")
+        self._conn_gen += 1
+        async with self.master_lock:
+            await self.drop_tunnel()
+            if not self.still_attached:
+                return
+            self.ssh_user, self.ssh_host, self.ssh_port = user, parsed_host, int(port)
+            # A login this panel has not used yet starts from the default again,
+            # and nothing said about the last one is news held over this one.
+            self.password, self.master_said = IOS_DEFAULT_PASSWORD, False
+            self._no_ip_tool = False
+            self.say_again()
+        who_login = escape(f"{self.ssh_user}@{self._bracketed_host}:{self.ssh_port}")
         self.write(f"ssh login [b]{who_login}[/]"
                    + ("" if user == "root" else "  [dim]— commands go through sudo[/]"))
-        # A login this panel has not used yet starts from the default again,
-        # and nothing said about the last one is news held over this one.
-        self.password, self.master_said = IOS_DEFAULT_PASSWORD, False
-        self.say_again()
         await self.load()
 
     def mirror_argv(self, index: int) -> list[str]:
@@ -5025,9 +6850,9 @@ class IosPanel(DevicePanel):
             )
             return True, ""
         cmd = (
-            f"[ -x {self.jb}/usr/bin/ioscpyd ] || [ -x /usr/bin/ioscpyd ] || "
-            f"[ -f {self.jb}/Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib ] || "
-            f"[ -f /Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib ] || "
+            "[ -x /var/jb/usr/bin/ioscpyd ] || [ -x /usr/bin/ioscpyd ] || "
+            "[ -f /var/jb/Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib ] || "
+            "[ -f /Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib ] || "
             "dpkg -s com.ioscpy.device 2>/dev/null | grep -q 'install ok installed'"
         )
         rc, _ = await self.run(cmd, root=False)
@@ -5064,6 +6889,12 @@ class IosPanel(DevicePanel):
         _, out = await self.run(IOS_PS, root=False)
         return pid_of(out.splitlines(), self.proc_name, self.proc_bundle)
 
+    def _server_version_candidates(self) -> list[str]:
+        if self._detected_server_path:
+            return [self._detected_server_path]
+        alt = "/usr/sbin/frida-server" if self.jb else "/var/jb/usr/sbin/frida-server"
+        return [self.server_path, alt]
+
     async def server_bytes(self) -> int | None:
         """The server's size, but only with the agent there beside it.
 
@@ -5074,35 +6905,53 @@ class IosPanel(DevicePanel):
         offering to start half an installation.
         """
         size = await super().server_bytes()
-        if size is None and self.jb:
-            cmd = "[ -f /usr/sbin/frida-server ] && wc -c < /usr/sbin/frida-server"
-            _, out = await self.run(cmd)
-            if s := next((int(tok) for tok in out.split() if tok.isdigit()), None):
-                size = s
-                self._detected_server_path = "/usr/sbin/frida-server"
-        if size is None and not self.jb:
-            cmd = "[ -f /var/jb/usr/sbin/frida-server ] && wc -c < /var/jb/usr/sbin/frida-server"
-            _, out = await self.run(cmd)
-            if s := next((int(tok) for tok in out.split() if tok.isdigit()), None):
-                size = s
-                self._detected_server_path = "/var/jb/usr/sbin/frida-server"
+        detected: str | None = None
         if size is None:
+            alt = "/usr/sbin/frida-server" if self.jb else "/var/jb/usr/sbin/frida-server"
+            rc, out = await self.run(f"[ -f {alt} ] && wc -c < {alt}")
+            if rc == 0 and (
+                s := next(
+                    (int(tok) for tok in out.split() if tok.isascii() and tok.isdigit()),
+                    None,
+                )
+            ):
+                size = s
+                detected = alt
+        if size is None:
+            self._detected_server_path = None
             return None
-        rc, _ = await self.run(
-            f"[ -f {self.server_junk}/frida-agent.dylib ] || "
-            f"[ -f {self.jb}/usr/lib/frida-1.0/frida-agent.dylib ] || "
-            f"[ -f /var/jb/usr/lib/frida/frida-agent.dylib ] || "
-            f"[ -f /var/jb/usr/lib/frida-1.0/frida-agent.dylib ] || "
-            f"[ -f /usr/lib/frida/frida-agent.dylib ] || "
-            f"[ -f /usr/lib/frida-1.0/frida-agent.dylib ]"
-        )
-        return size if rc == 0 else None
+        agent_paths = dict.fromkeys([
+            f"{self.server_junk}/frida-agent.dylib",
+            f"{self.jb}/usr/lib/frida-1.0/frida-agent.dylib",
+            "/var/jb/usr/lib/frida/frida-agent.dylib",
+            "/var/jb/usr/lib/frida-1.0/frida-agent.dylib",
+            "/usr/lib/frida/frida-agent.dylib",
+            "/usr/lib/frida-1.0/frida-agent.dylib",
+        ])
+        rc, _ = await self.run(" || ".join(f"[ -f {p} ]" for p in agent_paths))
+        if rc != 0:
+            self._detected_server_path = None
+            return None
+        self._detected_server_path = detected
+        return size
 
-    def _unpack_failed(self, unpacked: Path, msg: str, deb: Path | None = None) -> None:
+    @staticmethod
+    def _unpack_binaries(unpacked: Path) -> tuple[Path | None, Path | None]:
+        server_candidate = unpacked / "var/jb/usr/sbin/frida-server"
+        server_local = (
+            server_candidate
+            if server_candidate.is_file()
+            else next((p for p in unpacked.rglob("frida-server") if p.is_file()), None)
+        )
+        agent_local = next((p for p in unpacked.rglob("frida-agent.dylib") if p.is_file()), None)
+        return server_local, agent_local
+
+    async def _unpack_failed(self, unpacked: Path, msg: str, deb: Path | None = None) -> None:
         """An unpacked cache dir this incomplete must not be reused as "cached"."""
-        shutil.rmtree(unpacked, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, unpacked, ignore_errors=True)
         if deb is not None:
-            deb.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                deb.unlink(missing_ok=True)
         self.fail(msg)
 
     async def server_files(self, ver: str, arch: str) -> list[tuple[Path, str]] | None:
@@ -5118,59 +6967,79 @@ class IosPanel(DevicePanel):
         /var/jb. On a rootful one that prefix is stripped, which is the same
         `jb` the rest of this class already keys off.
         """
-        self.prune_cache(ver)
         archs = [arch]
         if arch == "arm64":
             archs.append("arm")
 
-        deb: Path | None = None
-        unpacked: Path | None = None
-        for a in archs:
-            cur_deb = CACHE / f"frida_{ver}_{self.frida_platform}-{a}.deb"
-            cur_unpacked = CACHE / f"frida-{ver}-{self.frida_platform}-{a}"
-            if cur_unpacked.is_dir():
-                deb, unpacked = cur_deb, cur_unpacked
-                self.write(f"cached  [b]{unpacked}[/]")
-                break
-            fresh = cur_deb.exists() and cur_deb.stat().st_size >= MIN_SERVER_BYTES
-            if fresh:
-                deb, unpacked = cur_deb, cur_unpacked
-                break
-            is_last = (a == archs[-1])
-            url = f"{FRIDA_RELEASES}/{ver}/frida_{ver}_{self.frida_platform}-{a}.deb"
-            if await self.download(url, cur_deb, quiet=not is_last):
-                deb, unpacked = cur_deb, cur_unpacked
-                break
-            if not is_last:
-                self.write(f"[dim]{self.frida_platform}-{a} not found, "
-                           f"trying fallback {self.frida_platform}-{archs[-1]}...[/]")
-
-        if not deb or not unpacked:
+        def cached_unpacked(a: str) -> Path | None:
+            p = CACHE / f"frida-{ver}-{self.frida_platform}-{a}"
+            if p.is_dir():
+                self.write(f"cached  [b]{escape(str(p))}[/]")
+                return p
             return None
 
-        if not unpacked.is_dir():
-            try:
-                inside = await asyncio.to_thread(unpack_deb, deb, unpacked)
-            except (OSError, ValueError, tarfile.TarError) as exc:
-                self._unpack_failed(unpacked, f"{deb.name}: {exc}", deb)
+        fetched = await self._fetch_arch_file(
+            ver, archs,
+            lambda a: f"frida_{ver}_{self.frida_platform}-{a}.deb",
+            lambda a: f"{FRIDA_RELEASES}/{ver}/frida_{ver}_{self.frida_platform}-{a}.deb",
+            extra_cached=cached_unpacked,
+        )
+        if not fetched:
+            return None
+
+        chosen_arch, _ = fetched
+        unpacked = CACHE / f"frida-{ver}-{self.frida_platform}-{chosen_arch}"
+        deb = CACHE / f"frida_{ver}_{self.frida_platform}-{chosen_arch}.deb"
+
+        lock = _DOWNLOAD_LOCKS.setdefault(unpacked, asyncio.Lock())
+        async with lock:
+            if not unpacked.is_dir():
+                tmp_unpack: Path | None = None
+                try:
+                    try:
+                        tmp_unpack = Path(tempfile.mkdtemp(prefix=f".{unpacked.name}.", dir=CACHE))
+                        inside = await asyncio.to_thread(unpack_deb, deb, tmp_unpack)
+                    except (OSError, ValueError, tarfile.TarError) as exc:
+                        if tmp_unpack is not None:
+                            await self._unpack_failed(tmp_unpack, f"{deb.name}: {exc}", deb)
+                            tmp_unpack = None
+                        else:
+                            self.fail(f"{deb.name}: {exc}")
+                        return None
+                    srv, agt = self._unpack_binaries(tmp_unpack)
+                    if srv is None:
+                        await self._unpack_failed(
+                            tmp_unpack, f"{deb.name} did not contain frida-server", deb,
+                        )
+                        tmp_unpack = None
+                        return None
+                    if agt is None:
+                        await self._unpack_failed(
+                            tmp_unpack, f"{deb.name} did not contain frida-agent.dylib", deb,
+                        )
+                        tmp_unpack = None
+                        return None
+                    try:
+                        tmp_unpack.replace(unpacked)
+                    except OSError as exc:
+                        await self._unpack_failed(tmp_unpack, f"{unpacked}: {exc}")
+                        tmp_unpack = None
+                        return None
+                    tmp_unpack = None
+                    self.write(f"unpack  {len(inside)} files from [b]{escape(deb.name)}[/]")
+                finally:
+                    if tmp_unpack is not None:
+                        await asyncio.to_thread(shutil.rmtree, tmp_unpack, ignore_errors=True)
+
+            server_local, agent_local = self._unpack_binaries(unpacked)
+            if server_local is None:
+                await self._unpack_failed(unpacked, f"{deb.name} did not contain frida-server")
                 return None
-            self.write(f"unpack  {len(inside)} files from [b]{deb.name}[/]")
-
-        # Find frida-server in unpacked
-        server_candidate = unpacked / "var/jb/usr/sbin/frida-server"
-        server_local = (server_candidate if server_candidate.is_file()
-                        else next(unpacked.rglob("frida-server"), None))
-        if not server_local or not server_local.is_file():
-            # Left as-is, an unpack interrupted partway through repeats this
-            # same failure on every retry, with no unpack ever tried again.
-            self._unpack_failed(unpacked, f"{deb.name} did not contain frida-server", deb)
-            return None
-
-        # Find frida-agent.dylib in unpacked (handles both frida/ and frida-1.0/)
-        agent_local = next(unpacked.rglob("frida-agent.dylib"), None)
-        if not agent_local or not agent_local.is_file():
-            self._unpack_failed(unpacked, f"{deb.name} did not contain frida-agent.dylib", deb)
-            return None
+            if agent_local is None:
+                await self._unpack_failed(
+                    unpacked, f"{deb.name} did not contain frida-agent.dylib",
+                )
+                return None
 
         # Build remote agent path preserving directory structure
         # (e.g. usr/lib/frida-1.0/frida-agent.dylib)
@@ -5194,18 +7063,84 @@ class IosPanel(DevicePanel):
                 seen.setdefault(p.removeprefix("/private"), p)
         return list(seen.values())
 
-    async def _first_matching_plist_dir(self, found: list[str]) -> str:
-        if len(found) > 1:
-            for p in found:
-                _, out_p = await self.run(
-                    f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
+    async def _read_plist_ids(self, paths: list[str]) -> dict[str, set[str]]:
+        """Decode plists on host via plistlib so container ownership is verified fail-closed."""
+        out_map: dict[str, set[str]] = {p: set() for p in paths}
+        for i in range(0, len(paths), 30):
+            chunk = paths[i : i + 30]
+            quoted = " ".join(shlex.quote(p) for p in chunk)
+            script = (
+                "command -v base64 >/dev/null 2>&1 || exit 127; "
+                f"for f in {quoted}; do "
+                'printf \'@plist %s\\n\' "$f"; '
+                '[ -r "$f" ] && base64 2>/dev/null < "$f"; '
+                'printf \'\\n@endplist\\n\'; '
+                "done"
+            )
+            rc, out = await self.run(script, timeout=30, root=True)
+            if rc == 127 or (not_there(out) and "@plist " not in out):
+                self.say_once(
+                    "base64",
+                    "no base64 on the phone: app container plists cannot be decoded",
+                    quiet=True,
                 )
-                if f'"{self.package}"' in out_p or f'=> {self.package}' in out_p:
-                    return p.rsplit("/", 1)[0]
-            return ""
-        return found[0].rsplit("/", 1)[0] if found else ""
+                break
+            cur_path: str | None = None
+            buf: list[str] = []
+            for raw_ln in out.splitlines():
+                ln = raw_ln.strip()
+                if ln.startswith("@plist "):
+                    cur_path = ln.removeprefix("@plist ")
+                    buf = []
+                elif ln == "@endplist":
+                    if cur_path is not None and buf:
+                        with contextlib.suppress(Exception):
+                            raw = base64.b64decode("".join(buf), validate=True)
+                            data = plistlib.loads(raw)
+                            if isinstance(data, dict):
+                                out_map[cur_path] = {
+                                    val for k in ("CFBundleIdentifier", "MCMMetadataIdentifier")
+                                    if isinstance((val := data.get(k)), str) and val
+                                }
+                    cur_path = None
+                    buf = []
+                elif cur_path is not None and ln:
+                    buf.append(ln)
+        return out_map
 
-    async def dir_holding(self, plists: str) -> str:
+    async def _verified_plist_dirs(
+        self, plists: list[str], match: Callable[[str, str], bool],
+    ) -> list[str]:
+        if not plists:
+            return []
+        ids_by_path = await self._read_plist_ids(plists)
+        return [
+            p.rsplit("/", 1)[0]
+            for p in plists
+            if any(match(p, ident) for ident in ids_by_path.get(p, ()))
+        ]
+
+    async def _find_containers(
+        self,
+        roots: str,
+        maxdepth: int,
+        target: str,
+        match: Callable[[str, str], bool],
+    ) -> list[str]:
+        find_cmd = (
+            "command -v grep >/dev/null 2>&1 || exit 127; "
+            f"find {roots} -maxdepth {maxdepth} "
+            "-name .com.apple.mobile_container_manager.metadata.plist "
+            f"-exec grep {self._package_grep_flags(target)} {{}} + 2>/dev/null"
+        )
+        rc, out = await self.run(find_cmd, timeout=120, root=True)
+        found = self._extract_plists(out)
+        if not found and (rc == 127 or not_there(out)):
+            self.say_once("grep", "no grep on the phone: an app's bundle and data"
+                          " directory cannot be searched for", quiet=True)
+        return await self._verified_plist_dirs(found, match)
+
+    async def dir_holding(self, plists: str, *, pkg: str | None = None) -> str:
         """The directory of the first plist naming the selected package, or "".
 
         grep, not a plist parser: the identifier sits as a plain string inside
@@ -5214,14 +7149,15 @@ class IosPanel(DevicePanel):
         grep on the phone, and a phone that has not got it would otherwise
         answer exactly like one where the app is not installed.
         """
-        if not self.package:
+        target = pkg or self.package
+        if not target:
             return ""
         # Fixed string match (-F): in bplist00, the byte immediately following the bundle
         # identifier string is an object marker byte (often 0x50-0x5F, ASCII 'P'-'_' for the
         # next key like MCMMetadataUUID), which causes regex word-boundary checks to fail.
         # Container directories are protected by sandbox entitlements from the mobile user,
         # so this search must always run as root.
-        cmd = f"grep -alsF {shlex.quote(self.package)} {plists} 2>/dev/null"
+        cmd = f"grep -alsF {shlex.quote(target)} {plists} 2>/dev/null"
         rc, out = await self.run(cmd, timeout=120, root=True)
         found = self._extract_plists(out)
         # grep is the one thing here that has to be on the phone, and a
@@ -5239,9 +7175,10 @@ class IosPanel(DevicePanel):
                           " directory cannot be searched for", quiet=True)
         elif not found and rc != 0 and out.strip():
             self.write(f"[yellow]{escape(out.strip()[:120])}")
-        return await self._first_matching_plist_dir(found)
+        dirs = await self._verified_plist_dirs(found, lambda _p, ident: ident == target)
+        return dirs[0] if dirs else ""
 
-    async def bundle_dir(self) -> str:
+    async def bundle_dir(self, *, pkg: str | None = None) -> str:
         """The .app the selected package was installed as, or "" if not found.
 
         The app list carries it where the installer is new enough to be asked
@@ -5249,7 +7186,10 @@ class IosPanel(DevicePanel):
         places an app can live — /var/containers for anything installed,
         /Applications for the system ones and whatever the jailbreak put there.
         """
-        if path := self.bundles.get(self.package or ""):
+        target = pkg or self.package
+        if not target:
+            return ""
+        if path := self.bundles.get(target):
             return path
         found = await self.dir_holding(
             "/var/containers/Bundle/Application/*/*.app/Info.plist"
@@ -5257,12 +7197,14 @@ class IosPanel(DevicePanel):
             # Only where it is a second place to look: on a rootful jailbreak
             # jb is empty and this is the line above written twice, which is
             # one more sweep of every Info.plist on the phone for nothing.
-            + (f" {self.jb}/Applications/*.app/Info.plist" if self.jb else ""))
-        if self.package and found:
-            self.bundles[self.package] = found
+            + (f" {self.jb}/Applications/*.app/Info.plist" if self.jb else ""),
+            pkg=target,
+        )
+        if found:
+            self.bundles[target] = found
         return found
 
-    async def data_dir(self) -> str:
+    async def data_dir(self, *, pkg: str | None = None) -> str:
         """The app's Data container, which is not the bundle it was installed from.
 
         An iOS app has two containers with two different UUIDs — MASTG-TECH-0059
@@ -5272,264 +7214,231 @@ class IosPanel(DevicePanel):
         metadata plist with the bundle id inside it, so it can be found the
         same way the bundle already is.
         """
-        if not self.package:
+        target = pkg or self.package
+        if not target:
             return ""
-        if path := self.data_containers.get(self.package):
+        if path := self.data_containers.get(target):
             return path
-        for pat in (
-            (
-                "/var/mobile/Containers/Data/Application/*"
-                "/.com.apple.mobile_container_manager.metadata.plist"
-            ),
-            (
-                "/private/var/mobile/Containers/Data/Application/*"
-                "/.com.apple.mobile_container_manager.metadata.plist"
-            ),
-        ):
-            if found := await self.dir_holding(pat):
-                self.data_containers[self.package] = found
-                return found
+        pat = (
+            "/var/mobile/Containers/Data/Application/*"
+            "/.com.apple.mobile_container_manager.metadata.plist"
+        )
+        if found := await self.dir_holding(pat, pkg=target):
+            self.data_containers[target] = found
+            return found
 
         # Fallback using find in case wildcard glob does not expand in the remote shell
-        grep_flags = self._package_grep_flags()
-        find_cmd = (
-            "find /var/mobile/Containers/Data/Application "
-            "/private/var/mobile/Containers/Data/Application "
-            "-name .com.apple.mobile_container_manager.metadata.plist "
-            f"-exec grep {grep_flags} {{}} + 2>/dev/null"
+        dirs = await self._find_containers(
+            "/var/mobile/Containers/Data/Application",
+            2, target, lambda _p, ident: ident == target,
         )
-        _, out = await self.run(find_cmd, timeout=120, root=True)
-        found_plists = self._extract_plists(out)
-        if container := await self._first_matching_plist_dir(found_plists):
-            self.data_containers[self.package] = container
-            return container
+        if dirs:
+            self.data_containers[target] = dirs[0]
+            return dirs[0]
         return ""
 
-    def _package_grep_flags(self) -> str:
-        return f"-alsF -e {shlex.quote(self.package or '')}"
+    def _package_grep_flags(self, pkg: str | None = None) -> str:
+        return f"-alsF -e {shlex.quote(pkg or self.package or '')}"
 
-    async def app_group_dirs(self) -> list[str]:
+    async def app_group_dirs(self, *, pkg: str | None = None) -> list[str]:
         """Find any shared AppGroup containers associated with this package.
 
         Modern iOS apps frequently store preferences (UserDefaults with suite names)
         and databases inside shared AppGroup containers rather than their primary
         data directory.
         """
-        if not self.package:
+        target = pkg or self.package
+        if not target:
             return []
-        grep_flags = self._package_grep_flags()
-        find_cmd = (
-            "find /var/mobile/Containers/Shared/AppGroup "
-            "/private/var/mobile/Containers/Shared/AppGroup "
-            "-maxdepth 2 -name .com.apple.mobile_container_manager.metadata.plist "
-            f"-exec grep {grep_flags} {{}} + 2>/dev/null"
+        return await self._find_containers(
+            "/var/mobile/Containers/Shared/AppGroup",
+            2,
+            target,
+            lambda _p, ident: (
+                ident in (target, f"group.{target}") or ident.startswith(f"group.{target}.")
+            ),
         )
-        _, out = await self.run(find_cmd, timeout=30, root=True)
-        found_plists = self._extract_plists(out)
-        paths: list[str] = []
-        for p in found_plists:
-            _, out_p = await self.run(
-                f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
-            )
-            if "MCMMetadataIdentifier" in out_p and not (
-                f'"{self.package}"' in out_p
-                or f'=> {self.package}' in out_p
-                or f'group.{self.package}"' in out_p
-                or f'group.{self.package}.' in out_p
-                or f'group.{self.package}\n' in out_p
-            ):
-                continue
-            paths.append(p.rsplit("/", 1)[0])
-        return paths
 
-    async def all_data_dirs(self) -> list[str]:
+    async def all_data_dirs(self, *, pkg: str | None = None) -> list[str]:
         """Find all matching Data container directories for the selected package.
 
         An app might have multiple data containers due to reinstallations, extensions,
         or different container locations. Wiping all of them ensures no stale or active
         container is left behind.
         """
-        if not self.package:
+        target = pkg or self.package
+        if not target:
             return []
-        found_dirs: list[str] = []
-        if primary := await self.data_dir():
-            found_dirs.append(primary)
-        grep_flags = self._package_grep_flags()
-        find_cmd = (
-            "find /var/mobile/Containers/Data/Application "
-            "/private/var/mobile/Containers/Data/Application "
-            "/var/mobile/Containers/Data/PluginKitPlugin "
-            "/private/var/mobile/Containers/Data/PluginKitPlugin "
-            "-maxdepth 3 -name .com.apple.mobile_container_manager.metadata.plist "
-            f"-exec grep {grep_flags} {{}} + 2>/dev/null"
+        return await self._find_containers(
+            "/var/mobile/Containers/Data/Application "
+            "/var/mobile/Containers/Data/PluginKitPlugin",
+            3,
+            target,
+            lambda p, ident: (
+                ident == target
+                or ("/PluginKitPlugin/" in p and ident.startswith(f"{target}."))
+            ),
         )
-        _, out = await self.run(find_cmd, timeout=30, root=True)
-        found_plists = self._extract_plists(out)
-        for p in found_plists:
-            container = p.rsplit("/", 1)[0]
-            if all(
-                container.removeprefix("/private") != d.removeprefix("/private")
-                for d in found_dirs
-            ):
-                _, out_p = await self.run(
-                    f"plutil -p {shlex.quote(p)} 2>/dev/null", timeout=10, root=True
-                )
-                if "MCMMetadataIdentifier" in out_p and not (
-                    f'"{self.package}"' in out_p
-                    or f'=> {self.package}' in out_p
-                    or f'"{self.package}.' in out_p
-                    or f'=> {self.package}.' in out_p
-                ):
-                    continue
-                found_dirs.append(container)
-        return found_dirs
 
-    async def clear_app_data(self) -> bool:
-        """Clear all data for the selected app without uninstalling it."""
-        if not self.package:
-            return False
+    _CLEAR_RESERVED = frozenset({
+        "preferences", "library", "application support", "caches", "webkit",
+        "cookies", "httpstorages", "saved application state", "splashboard",
+        "syncedpreferences", "safari", "keyboard", "mail", "accounts",
+        "identityservices", "logs", "mediastream", "mobileinstallation",
+        "voiceservices", "passbooks", "system", "apple", "springboard",
+        "mobile", "root", "daemon", "server", "cfprefsd", "launchd",
+        "trustd", "securityd", "notifyd", "wifid", "kernel", "ssh",
+        "sshd", "bash", "sh", "zsh", "python", "frida", "frida-server",
+        "objection", "client", "service", "manager", "agent", "helper",
+        "plugin", "extension", "share", "group", "data", "bundle",
+        "application", "test", "main", "debug", "ios", "app",
+        "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "me", "dev",
+        "google", "meta", "facebook", "microsoft",
+    })
+    _CONTAINER_RE = re.compile(
+        r"^(/private)?/var/mobile/Containers/"
+        r"(Data/(Application|PluginKitPlugin)|Shared/AppGroup)/(?!\.\.?$)[^/]+$"
+    )
 
-        reserved = {
-            "preferences", "library", "application support", "caches", "webkit",
-            "cookies", "httpstorages", "saved application state", "splashboard",
-            "syncedpreferences", "safari", "keyboard", "mail", "accounts",
-            "identityservices", "logs", "mediastream", "mobileinstallation",
-            "voiceservices", "passbooks", "system", "apple", "springboard",
-            "mobile", "root", "daemon", "server", "cfprefsd", "launchd",
-            "trustd", "securityd", "notifyd", "wifid", "kernel", "ssh",
-            "sshd", "bash", "sh", "zsh", "python", "frida", "frida-server",
-            "objection", "client", "service", "manager", "agent", "helper",
-            "plugin", "extension", "share", "group", "data", "bundle",
-            "application", "test", "main", "debug", "ios", "app",
-            "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "me", "dev",
-            "google", "meta", "facebook", "microsoft",
-        }
+    @staticmethod
+    def _escape_ere(text: str) -> str:
+        return re.sub(r"([.^$*+?()[\]{}|\\])", r"\\\1", text)
 
-        suffix_pat = r"[-_]?(?:app|application|client|ios)$"
-        candidates: list[str] = [self.package]
-        if self.proc_name:
-            candidates.append(self.proc_name)
-            proc_stripped = re.sub(suffix_pat, "", self.proc_name, flags=re.IGNORECASE)
-            if proc_stripped != self.proc_name and len(proc_stripped) >= 3:
-                candidates.append(proc_stripped)
-        else:
-            pkg_parts = self.package.split(".")
-            if len(pkg_parts) > 1 and len(pkg_parts[-1]) >= 3:
-                candidates.append(pkg_parts[-1])
-
-        pkg_stripped = re.sub(suffix_pat, "", self.package, flags=re.IGNORECASE)
-        if pkg_stripped != self.package and len(pkg_stripped) >= 4 and "." in pkg_stripped:
-            candidates.append(pkg_stripped)
-
+    @classmethod
+    def _clear_app_plan(
+        cls, pkg: str, proc_name: str, bdir: str, target_dirs: list[str],
+    ) -> tuple[list[str], list[str], int]:
+        candidates = [pkg] + ([proc_name] if proc_name else [])
         tokens: list[str] = []
         seen: set[str] = set()
         for cand in candidates:
             for variant in (cand, cand.lower()):
                 c = variant.strip()
-                if len(c) >= 3 and c.lower() not in reserved and c not in seen:
+                if (
+                    len(c) >= 3
+                    and ".." not in c
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]*", c)
+                    and c.lower() not in cls._CLEAR_RESERVED
+                    and c not in seen
+                ):
                     seen.add(c)
                     tokens.append(c)
 
-        if pid := await self.app_pid():
-            await self.run(f"kill -9 {pid}")
-            await asyncio.sleep(0.3)
-
-        bdir = await self.bundle_dir()
         kill_cmds: list[str] = []
         if bdir and len(bdir) > 5:
-            kill_cmds.append(f"pkill -9 -f {shlex.quote(bdir)} 2>/dev/null || true")
-
+            kill_cmds.append(
+                f"pkill -9 -f {shlex.quote(cls._escape_ere(bdir))} 2>/dev/null || true"
+            )
         for tok in tokens:
             t_q = shlex.quote(tok)
             kill_cmds.append(f"killall -9 {t_q} 2>/dev/null || true")
             kill_cmds.append(f"pkill -9 -x {t_q} 2>/dev/null || true")
 
-        if kill_cmds:
-            await self.run(" ; ".join(kill_cmds))
-        await self.run("killall -9 cfprefsd 2>/dev/null || true")
-
-        data_dirs = await self.all_data_dirs()
-        if not data_dirs and not bdir:
-            self.fail(f"no data container found for {self.package}")
-            return False
-        if data_dirs:
-            self.write(f"clear   [b]{escape(self.package)}[/] in {len(data_dirs)} container(s)...")
-        else:
-            self.write(f"clear   [b]{escape(self.package)}[/] (system/unboxed app)...")
-        target_dirs = list(data_dirs)
-        for gdir in await self.app_group_dirs():
-            if gdir not in target_dirs:
-                target_dirs.append(gdir)
-
         parts: list[str] = []
+        valid_containers = 0
         for d in target_dirs:
+            if not cls._CONTAINER_RE.fullmatch(d):
+                continue
+            valid_containers += 1
             dq = shlex.quote(d)
             parts.append(
-                f"(cd {dq} 2>/dev/null && "
+                f"(cd {dq} && "
                 "find . -mindepth 1 -maxdepth 1 "
                 "! -name .com.apple.mobile_container_manager.metadata.plist "
-                "-exec rm -rf {} + 2>/dev/null && "
+                "-exec rm -rf {} + && "
                 "mkdir -p Documents Library/Preferences tmp && "
-                "chown -R mobile:mobile Documents Library tmp) || true"
+                "chown -R mobile:mobile Documents Library tmp)"
             )
 
         base_paths = ("/var/mobile", "/var/root", "/var/jb/var/mobile", "/var/jb/var/root")
-
         rm_targets: list[str] = []
         for base in base_paths:
             for tok in tokens:
                 t_q = shlex.quote(tok)
                 if "." in tok:
                     rm_targets.append(f"{base}/Library/{t_q}")
-                    rm_targets.append(f"{base}/Library/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Preferences/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Preferences/ByHost/{t_q}.*")
-                rm_targets.append(f"{base}/Library/SyncedPreferences/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Application\\ Support/{t_q}")
-                rm_targets.append(f"{base}/Library/Application\\ Support/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Caches/{t_q}")
-                rm_targets.append(f"{base}/Library/Caches/{t_q}.*")
-                rm_targets.append(f"{base}/Library/WebKit/{t_q}")
-                rm_targets.append(f"{base}/Library/WebKit/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Cookies/{t_q}.*")
-                rm_targets.append(f"{base}/Library/HTTPStorages/{t_q}.*")
-                rm_targets.append(f"{base}/Library/Saved\\ Application\\ State/{t_q}.*")
-                rm_targets.append(f"{base}/Library/SplashBoard/Snapshots/{t_q}.*")
+                byhost_pat = (
+                    f"{base}/Library/Preferences/ByHost/{t_q}."
+                    + "[0-9A-Fa-f]" * 8
+                    + "*.plist"
+                )
+                rm_targets.extend([
+                    f"{base}/Library/Preferences/{t_q}.plist",
+                    f"{base}/Library/Preferences/{t_q}.plist.*",
+                    byhost_pat,
+                    f"{base}/Library/SyncedPreferences/{t_q}.plist",
+                    f"{base}/Library/SyncedPreferences/{t_q}.plist.*",
+                    f"{base}/Library/Application\\ Support/{t_q}",
+                    f"{base}/Library/Caches/{t_q}",
+                    f"{base}/Library/WebKit/{t_q}",
+                    f"{base}/Library/Cookies/{t_q}.binarycookies",
+                    f"{base}/Library/HTTPStorages/{t_q}",
+                    f"{base}/Library/HTTPStorages/{t_q}.binarycookies",
+                    f"{base}/Library/Saved\\ Application\\ State/{t_q}.savedState",
+                    f"{base}/Library/SplashBoard/Snapshots/{t_q}",
+                ])
 
         for tok in tokens:
             t_q = shlex.quote(tok)
-            for tmp_base in ("/tmp", "/var/tmp", "/var/run", "/var/jb/tmp"):
-                rm_targets.extend([f"{tmp_base}/{t_q}", f"{tmp_base}/{t_q}.*"])
+            for tmp_base in ("/tmp", "/var/tmp", "/var/jb/tmp"):
+                rm_targets.append(f"{tmp_base}/{t_q}")
 
-        batch_size = 25
-        for i in range(0, len(rm_targets), batch_size):
-            chunk = " ".join(rm_targets[i : i + batch_size])
-            parts.append(f"rm -rf {chunk} 2>/dev/null || true")
-
-        if self.package == "com.apple.mobilesafari":
-            parts.append(
-                "rm -rf /var/mobile/Library/Safari/History.db* "
-                "/var/mobile/Library/Safari/Bookmarks.db* "
-                "/var/mobile/Library/Safari/SuspendState.plist* "
-                "/var/mobile/Library/Safari/Tabs.db* "
-                "/var/mobile/Library/Safari/BrowserState.db* "
-                "/var/mobile/Library/Safari/CloudTabs.db* "
-                "/var/mobile/Library/Safari/Favicons.db* "
-                "/var/mobile/Library/Safari/PerSitePreferences.db* "
-                "/var/mobile/Library/Safari/ReadingList.db* 2>/dev/null || true"
-            )
+        for i in range(0, len(rm_targets), 25):
+            chunk = " ".join(rm_targets[i : i + 25])
+            parts.append(f"{{ rm -rf -- {chunk} 2>/dev/null || true; }}")
 
         for tok in tokens:
-            if "." in tok or tok == self.proc_name:
-                parts.append(f"defaults delete {shlex.quote(tok)} 2>/dev/null || true")
+            if "." in tok or tok == proc_name:
+                parts.append(f"{{ defaults delete {shlex.quote(tok)} 2>/dev/null || true; }}")
 
-        parts.append("killall -9 cfprefsd 2>/dev/null || true")
+        parts.append("{ killall -9 cfprefsd 2>/dev/null || true; }")
+        return kill_cmds, parts, valid_containers
 
-        clean_cmd = " && ".join(parts)
-        rc, out = await self.run(clean_cmd)
-        self.data_containers.pop(self.package, None)
+    async def clear_app_data(self, *, pkg: str | None = None) -> bool:
+        """Clear all data for the selected app without uninstalling it."""
+        target_pkg = pkg or self.package
+        if not target_pkg:
+            return False
+
+        pid = await self.app_pid() if target_pkg == (self.package or "") else None
+        proc_name = (self.proc_name if target_pkg == (self.package or "")
+                     else self.executables.get(target_pkg, ""))
+        if pid:
+            await self.run(f"kill -9 {pid}")
+            await asyncio.sleep(0.3)
+
+        bdir = await self.bundle_dir(pkg=target_pkg)
+        data_dirs = await self.all_data_dirs(pkg=target_pkg)
+        is_sandboxed = bool(
+            bdir and re.match(r"^(/private)?/var/containers/Bundle/Application/", bdir)
+        )
+        if not data_dirs and (not bdir or is_sandboxed):
+            self.fail(f"no data container found for {target_pkg}")
+            return False
+        if data_dirs:
+            self.write(f"clear   [b]{escape(target_pkg)}[/] in {len(data_dirs)} container(s)...")
+        else:
+            self.write(f"clear   [b]{escape(target_pkg)}[/] (system/unboxed app)...")
+        target_dirs = list(data_dirs)
+        for gdir in await self.app_group_dirs(pkg=target_pkg):
+            if gdir not in target_dirs:
+                target_dirs.append(gdir)
+
+        kill_cmds, parts, valid_containers = self._clear_app_plan(
+            target_pkg, proc_name, bdir, target_dirs,
+        )
+        if target_dirs and valid_containers == 0:
+            self.fail(f"no valid data container found for {target_pkg}")
+            return False
+
+        if kill_cmds:
+            await self.run(" ; ".join(kill_cmds))
+        await self.run("killall -9 cfprefsd 2>/dev/null || true")
+
+        rc, out = await self.run(" && ".join(parts), timeout=120)
+        self.data_containers.pop(target_pkg, None)
         if rc == 0:
-            self.write(f"[dim]cleared app data for {escape(self.package)}")
+            self.write(f"[dim]cleared app data for {escape(target_pkg)}")
             return True
         self.fail(f"clear data failed: {out.strip() or 'failed'}")
         return False
@@ -5549,8 +7458,9 @@ class IosPanel(DevicePanel):
         screen and the only way through is the phone itself — one line, in the
         log the pane runs underneath rather than over.
         """
+        pkg = self.package or ""
         if not await self.launch_app():
-            self.write(f"[yellow]open {escape(self.package or '')} on the phone:"
+            self.write(f"[yellow]open {escape(pkg)} on the phone:"
                        " a suspended app has nothing running to attach to")
 
     async def launch_app(self) -> bool:
@@ -5572,7 +7482,9 @@ class IosPanel(DevicePanel):
         here, so it comes back as False and the caller asks for the app to be
         opened on the phone instead. See not_there().
         """
-        target = shlex.quote(self.package or "")
+        if not (pkg := self.package):
+            return False
+        target = shlex.quote(pkg)
         rc, out = await self.run(f"open {target}", root=False)
         if rc == 0:
             return True
@@ -5581,9 +7493,9 @@ class IosPanel(DevicePanel):
         # and every one of them words it differently.
         if rc == 127 or not_there(out):
             return False
-        self.write(f"[yellow]open {escape(self.package or '')}:"
+        self.write(f"[yellow]open {escape(pkg)}:"
                    f" {escape(last_line(out)) or f'exited {rc}'}")
-        if self.ssh_user == "root":
+        if self.ssh_user == "root" or self.package != pkg:
             return False
         rc, out = await self.run(f"open {target}")
         if rc == 0:
@@ -5612,8 +7524,6 @@ class MOABile(App):
        the one with hundreds of entries behind it, and the block above already
        caps it at a share of the sidebar. */
     #packages {
-        height: auto;
-        max-height: 12;
         overflow-x: auto;
         overflow-y: auto;
         scrollbar-size-vertical: 1;
@@ -5638,9 +7548,6 @@ class MOABile(App):
     ListView:focus > ListItem.-selected { background: $accent; color: $background; }
     ListView:focus > ListItem.-highlight Label,
     ListView:focus > ListItem.-selected Label { color: $background; text-style: bold; }
-    ListItem.-dir Label { color: $primary; text-style: bold; }
-    ListView:focus > ListItem.-highlight.-dir Label,
-    ListView:focus > ListItem.-selected.-dir Label { color: $background; text-style: bold; }
     #devices > .-active Label, #packages > .-active Label { color: $accent; text-style: bold; }
     #devices:focus > .-active.-highlight Label,
     #devices:focus > .-active.-selected Label,
@@ -5652,12 +7559,37 @@ class MOABile(App):
        panel itself it would hold the rule above a running tool a column short
        of each border. */
     .panel { width: 1fr; min-width: 40; border: round $panel; padding: 0; }
-    .panel > Static, .panel > RichLog, .panel > TerminalPane { padding: 0 1; }
+    .panel > Static, .panel > RichLog,
+    .panel > TerminalPane, .panel > StreamPane { padding: 0 1; }
     .panel:focus, .panel:focus-within { border: round $accent; }
     #empty { width: 1fr; height: 1fr; content-align: center middle; color: $text-muted; }
     .head { background: $panel; color: $text-muted; padding: 0 1; }
-    TerminalPane { height: 0; }
-    .running TerminalPane { height: 1fr; border-top: solid $accent; }
+    TerminalPane, StreamPane { height: 0; display: none; }
+    .running TerminalPane, .running StreamPane {
+        display: block; height: 1fr; border-top: solid $accent;
+    }
+    TerminalPane.-inactive, StreamPane.-inactive { display: none; }
+    .running TerminalPane.-hover-divider,
+    .running StreamPane.-hover-divider { border-top: heavy $accent; }
+    .running TerminalPane.-resizing,
+    .running StreamPane.-resizing { border-top: heavy $primary; }
+    .tool-tabs { height: 0; display: none; background: $surface; padding: 0 1; }
+    .running .tool-tabs { height: 1; display: block; scrollbar-size-horizontal: 0; }
+    .stream-filter-bar { height: 1; background: $panel; }
+    .stream-filter-icon { width: auto; padding: 0 1 0 0; color: $text-muted; }
+    .stream-filter-input {
+        width: 1fr; height: 1; border: none; background: transparent; padding: 0;
+    }
+    .stream-filter-count { width: auto; padding: 0 0 0 1; color: $text-muted; }
+    .stream-log { height: 1fr; background: transparent; }
+    ToolTab {
+        width: auto; height: 1; padding: 0 1; margin-right: 1;
+        color: $text-muted; background: $panel;
+    }
+    ToolTab:hover { color: $foreground; }
+    ToolTab.-active { background: $accent; color: $background; text-style: bold; }
+    ToolTab.-exited { color: $error; }
+    ToolTab.-active.-exited { background: $error; color: $background; text-style: bold; }
     RichLog { height: 1fr; }
     ListView { height: auto; max-height: 12; }
     /* Borderless and one row tall: Textual's Input is three rows by default,
@@ -5754,6 +7686,8 @@ class MOABile(App):
         self.waiting: list[tuple[str, str]] = []
         self._active: DevicePanel | None = None
         self._ticking = False
+        self._refresh_lock = asyncio.Lock()
+        self._quitting = False
         # Serials with an open_or_close() in flight: a second toggle of the same
         # row before the first finishes mounting must not race it, while a
         # different device's toggle must not be blocked by it.
@@ -5778,14 +7712,14 @@ class MOABile(App):
                 # "devices" gives way — the rows under it are the devices, and the
                 # empty panel is where "enter toggles" is said at more length.
                 yield Static("MOABile · mother of all mobile", classes="head")
-                yield ListView(id="devices")
+                yield NavListView(id="devices")
                 # At the foot of the sidebar, not under the devices: the apps
                 # belong to whichever device is marked active above, and the
                 # gap between the two lists is what says so.
                 with Vertical(id="apps"):
                     yield Static("apps", classes="head", id="pkghead")
                     yield Input(placeholder="filter…", id="filter")
-                    yield ListView(id="packages")
+                    yield NavListView(id="packages")
             with HorizontalScroll(id="panels"):
                 yield Static(id="empty")
         with Horizontal(id="bar"):
@@ -5823,23 +7757,39 @@ class MOABile(App):
         binding = next(b for b in self.BINDINGS if isinstance(b, Binding) and b.key == key)
         return BarKey(key, binding.description, binding.tooltip, id=f"barkey-{key}")
 
-    def _update_barkey_visibility(self) -> None:
+    def _base_screen(self) -> Screen[Any] | None:
+        return self.screen_stack[0] if self.screen_stack else None
+
+    def _focused_widget(self) -> Any:
         try:
-            focused = self.focused
+            return self.focused
         except (ScreenStackError, AttributeError):
-            focused = None
-        hide = isinstance(focused, (Input, TextArea, TerminalPane))
+            return None
+
+    def _copy_and_notify(self, text: str, what: str = "selection") -> None:
+        self.copy_to_clipboard(text)
+        self.notify(f"copied {what} ({len(text)} chars)")
+
+    def _update_barkey_visibility(self) -> None:
+        if (base := self._base_screen()) is None:
+            return
+        focused = base.focused
+        hide = isinstance(focused, Input) or (
+            isinstance(focused, TerminalPane) and focused.running
+        )
         for key_id in ("barkey-b", "barkey-h"):
             with contextlib.suppress(NoMatches):
-                self.query_one(f"#{key_id}", BarKey).display = not hide
+                base.query_one(f"#{key_id}", BarKey).display = not hide
 
     def on_descendant_blur(self, _event: events.DescendantBlur) -> None:
         self._update_barkey_visibility()
 
     def _update_layout_responsiveness(self, size: Size | None = None) -> None:
+        if (base := self._base_screen()) is None:
+            return
         with contextlib.suppress(NoMatches):
             curr_size = size or self.size
-            side = self.query_one("#side", Vertical)
+            side = base.query_one("#side", Vertical)
             if curr_size.width < 90:
                 side.styles.width = max(24, min(34, int(curr_size.width * 0.35)))
             else:
@@ -5847,8 +7797,10 @@ class MOABile(App):
             self._update_package_list_height(curr_size)
 
     def _update_package_list_height(self, size: Size | None = None) -> None:
+        if (base := self._base_screen()) is None:
+            return
         with contextlib.suppress(NoMatches):
-            lv = self.query_one("#packages", ListView)
+            lv = base.query_one("#packages", ListView)
             curr_size = size or self.size
             if curr_size.height < 24:
                 body_h = max(6, curr_size.height - 2)
@@ -5866,13 +7818,10 @@ class MOABile(App):
         # and only make the mode command a list to scroll.
         self.register_theme(DARK)
         self.register_theme(LIGHT)
-        # Only if both are still there: a Textual that renames its built-ins
-        # would otherwise leave this app with no theme at all.
-        if all(name in self.available_themes for name in KEEP_THEMES):
-            for name in list(self.available_themes):
-                if name not in KEEP_THEMES:
-                    self.unregister_theme(name)
-            self.theme = KEEP_THEMES[0]
+        for name in list(self.available_themes):
+            if name not in KEEP_THEMES:
+                self.unregister_theme(name)
+        self.theme = KEEP_THEMES[0]
         self._update_layout_responsiveness()
         self.startup()
 
@@ -5925,7 +7874,9 @@ class MOABile(App):
 
     @property
     def panels(self) -> list[DevicePanel]:
-        return list(self.query(DevicePanel))
+        if (base := self._base_screen()) is None:
+            return []
+        return list(base.query(DevicePanel))
 
     @property
     def active(self) -> DevicePanel | None:
@@ -5950,8 +7901,11 @@ class MOABile(App):
         """
         # is_attached, not is_mounted: a removed widget still answers True to
         # the second one, and every key went on reaching it.
-        if (focused := self.focused) is not None and not focused.is_attached:
-            self.set_focus(self.active)
+        base = self._base_screen()
+        for scr in list(self.screen_stack):
+            if (focused := scr.focused) is not None and not focused.is_attached:
+                scr.set_focus(self.active if scr is base else None)
+        self._update_barkey_visibility()
 
     def panel(self, serial: str) -> DevicePanel | None:
         return next((p for p in self.panels if p.serial == serial), None)
@@ -6008,21 +7962,26 @@ class MOABile(App):
 
     def render_device_rows(self) -> None:
         """Redraw the sidebar from known serials. No I/O, so it cannot recurse."""
-        lv = self.query_one("#devices", ListView)
-        index = lv.index
-        lv.clear()
-        for serial in self.serials:
-            panel = self.panel(serial)
-            dot = ("●", "green") if panel else ("○", "dim")
-            note = panel.summary() if panel else self.kinds.get(serial, "")
-            lv.append(ValueItem(serial, Text.assemble(
-                dot, f" {short_serial(serial)}", ("  " + note[:14], "dim") if note else "")))
-        for serial, state in self.waiting:
-            lv.append(ValueItem(serial, Text.assemble(
-                ("✗", "red"), f" {short_serial(serial)}", (f"  {state}", "red"))))
-        if index is not None and index < len(self.serials):
-            lv.index = index
-        self.mark_active()
+        if (base := self._base_screen()) is None:
+            return
+        with contextlib.suppress(NoMatches):
+            lv = base.query_one("#devices", ListView)
+            index = lv.index
+            lv.clear()
+            for serial in self.serials:
+                panel = self.panel(serial)
+                dot = ("●", "green") if panel else ("○", "dim")
+                note = panel.summary() if panel else self.kinds.get(serial, "")
+                lv.append(ValueItem(serial, Text.assemble(
+                    dot, f" {short_serial(serial)}",
+                    ("  " + note[:14], "dim") if note else "",
+                )))
+            for serial, state in self.waiting:
+                lv.append(ValueItem(serial, Text.assemble(
+                    ("✗", "red"), f" {short_serial(serial)}", (f"  {state}", "red"))))
+            if index is not None and index < len(self.serials) + len(self.waiting):
+                lv.index = index
+            self.mark_active()
 
     def mark_active(self) -> None:
         """Mark the row of the device and package the keys are about.
@@ -6032,13 +7991,16 @@ class MOABile(App):
         moved would drop the cursor back to the top the way the package list
         once did.
         """
+        if (base := self._base_screen()) is None:
+            return
         panel = self.active
         serial = panel.serial if panel else None
         pkg = panel.package or "" if panel else None
-        for row in self.query_one("#devices", ListView).query(ValueItem):
-            row.set_class(row.value == serial, "-active")
-        for row in self.query_one("#packages", ListView).query(ValueItem):
-            row.set_class(row.value == pkg, "-active")
+        with contextlib.suppress(NoMatches):
+            for row in base.query_one("#devices", ListView).query(ValueItem):
+                row.set_class(row.value == serial, "-active")
+            for row in base.query_one("#packages", ListView).query(ValueItem):
+                row.set_class(row.value == pkg, "-active")
 
     async def attached(self) -> tuple[dict[str, str], list[tuple[str, str]]]:
         """({serial: family}, [(serial, why it is not usable)]).
@@ -6057,36 +8019,64 @@ class MOABile(App):
             sh("adb", "devices") if "android" in self.ready else _nothing(),
             # -l is one udid per line; anything with a space in it is a message.
             sh("idevice_id", "-l") if "ios" in self.ready else _nothing())
-        # Only the rows adb separates with a tab. Dropping the first line was
-        # not enough: on a cold start adb announces its daemon in two more,
-        # sh() folds those in with the rest, and "List of devices attached"
-        # itself came back as a device called "List" that was "of".
-        rows = [line.split() for line in droid[1].splitlines() if "\t" in line]
-        found.update({row[0]: "android" for row in rows if len(row) > 1 and row[1] == "device"})
-        waiting += [(row[0], row[1]) for row in rows if len(row) > 1 and row[1] != "device"]
-        found.update({ln.strip(): "ios" for ln in phone[1].splitlines()
-                      if ln.strip() and " " not in ln.strip()})
+        if "android" in self.ready:
+            if droid[0] != 0:
+                found.update({s: k for s, k in self.kinds.items() if k == "android"})
+                waiting.extend(self.waiting)
+            else:
+                rows = [line.split() for line in droid[1].splitlines() if "\t" in line]
+                for row in rows:
+                    if len(row) < 2 or not _valid_serial(row[0]):
+                        continue
+                    if row[1] == "device":
+                        found[row[0]] = "android"
+                    else:
+                        waiting.append((row[0], row[1]))
+        if "ios" in self.ready:
+            if phone[0] != 0:
+                found.update({s: k for s, k in self.kinds.items() if k == "ios"})
+            else:
+                for ln in phone[1].splitlines():
+                    if (s := ln.strip()) and _valid_serial(s):
+                        found[s] = "ios"
         return found, waiting
 
     async def refresh_devices(self, auto_open: bool = False) -> None:
         """Read what is attached, keeping what is there but not usable too."""
-        found, waiting = await self.attached()
-        serials = list(found)
-        if (serials, waiting) == (self.serials, self.waiting) and not auto_open:
-            return
-        self.serials, self.waiting, self.kinds = serials, waiting, found
-        for p in self.panels:                       # drop panels for unplugged devices
-            if p.serial not in serials:
-                await p.shutdown()
-                await p.remove()
-        self.keep_focus_alive()
-        # Only on the first pass: otherwise closing the last panel reopens it.
-        if auto_open and not self.panels and serials:
-            await self.toggle_panel(serials[0])
-        self.render_device_rows()
-        # The set of devices decides what the middle and the title say, and
-        # with nothing attached nothing else was ever going to call this.
-        self.sync_sidebar()
+        to_open = ""
+        async with self._refresh_lock:
+            found, waiting = await self.attached()
+            serials = list(found)
+            stale = [
+                p for p in self.panels
+                if p.serial not in serials and p.serial not in self._toggling
+            ]
+            if (serials, waiting) == (self.serials, self.waiting) and not auto_open and not stale:
+                return
+            self.serials, self.waiting, self.kinds = serials, waiting, found
+            for p in stale:                             # drop panels for unplugged devices
+                self._toggling.add(p.serial)
+                try:
+                    await p.shutdown()
+                    if self._active is p:
+                        self._active = None
+                    await p.remove()
+                finally:
+                    self._toggling.discard(p.serial)
+            self.keep_focus_alive()
+            # Only on the first pass: otherwise closing the last panel reopens it.
+            if auto_open and not self.panels and serials and serials[0] not in self._toggling:
+                to_open = serials[0]
+            self.render_device_rows()
+            # The set of devices decides what the middle and the title say, and
+            # with nothing attached nothing else was ever going to call this.
+            self.sync_sidebar()
+        if to_open and to_open not in self._toggling:
+            self._toggling.add(to_open)
+            try:
+                await self.toggle_panel(to_open)
+            finally:
+                self._toggling.discard(to_open)
 
     @work(exclusive=True, group="rescan")
     async def action_rescan(self) -> None:
@@ -6099,11 +8089,26 @@ class MOABile(App):
         self._ticking = True
         try:
             await self.refresh_devices()
-            for p in self.panels:
-                if isinstance(p, IosPanel) and not p.root:
-                    p.master_said = False
-                    await p.describe()
+
+            async def refresh_one(p: DevicePanel) -> None:
+                if isinstance(p, IosPanel):
+                    p.said_ok("tunnel-down")
+                    if not p.root or p.master_said:
+                        p.master_said = False
+                        if not p.root:
+                            await p.describe()
+                        else:
+                            await p.refresh_stats()
                 await p.load_packages()
+
+            panels = list(self.panels)
+            results = await asyncio.gather(
+                *(refresh_one(p) for p in panels), return_exceptions=True,
+            )
+            for p, result in zip(panels, results, strict=True):
+                if isinstance(result, Exception):
+                    p.fail(f"rescan: {result}")
+            self.render_device_rows()
             self.sync_sidebar()
         finally:
             self._ticking = False
@@ -6114,13 +8119,20 @@ class MOABile(App):
                         " then r", severity="warning")
             return
         if panel := self.panel(serial):
+            if panel._shutting_down:
+                return
             await panel.shutdown()
+            if self._active is panel:
+                self._active = None
             await panel.remove()
             self.keep_focus_alive()
         else:
-            family = AndroidPanel if self.kinds.get(serial) == "android" else IosPanel
+            if serial not in self.kinds or (base := self._base_screen()) is None:
+                return
+            family = AndroidPanel if self.kinds[serial] == "android" else IosPanel
             panel = family(serial, self)
-            await self.query_one("#panels", HorizontalScroll).mount(panel)
+            with contextlib.suppress(NoMatches):
+                await base.query_one("#panels", HorizontalScroll).mount(panel)
             self._active = panel
             panel.focus()
             self.sync_sidebar()
@@ -6130,16 +8142,13 @@ class MOABile(App):
 
     def action_panel(self) -> None:
         """Hide the sidebar, handing its columns to the device panels."""
-        side = self.query_one("#side")
-        side.display = not side.display
-        if not side.display:
-            # The sidebar must not keep the keyboard while it is invisible:
-            # enter and the arrows would go to a list of rows nobody can see.
-            # The active panel where there is one — and where there is none,
-            # nothing at all, which is what this used to miss: it left focus
-            # in the hidden list rather than blurring it. See keep_focus_alive,
-            # which does the same for a panel that has gone away.
-            self.set_focus(self.active)
+        if (base := self._base_screen()) is None:
+            return
+        with contextlib.suppress(NoMatches):
+            side = base.query_one("#side")
+            side.display = not side.display
+            if not side.display:
+                self.set_focus(self.active)
 
     # --------------------------------------------------------------- sidebar
 
@@ -6158,8 +8167,10 @@ class MOABile(App):
                           if panel else "no device")
         # NoMatches: focus can move — and this runs — before the sidebar is
         # mounted, and a crash there would take the app down at startup.
+        if (base := self._base_screen()) is None:
+            return
         with contextlib.suppress(NoMatches):
-            empty = self.query_one("#empty", Static)
+            empty = base.query_one("#empty", Static)
             empty.display = not self.panels
             if self.serials:
                 empty.update("no panel open\n\nenter on a device in the sidebar,"
@@ -6177,8 +8188,8 @@ class MOABile(App):
                 why = f"\n\n[dim]{', '.join(out)} not scanned: tools missing[/]" if out else ""
                 empty.update(f"no device attached\n\nplug one in,"
                              f" then [b]r[/] to scan again{why}{HELP_HINT}")
-            self.mark_active()
-            self.show_packages(self.query_one("#filter", Input).value)
+            self.refresh_bindings()
+            self.show_packages(base.query_one("#filter", Input).value)
 
     def show_packages(self, needle: str, rows: bool = True) -> None:
         """The package count always, and the rows themselves when they changed.
@@ -6188,6 +8199,8 @@ class MOABile(App):
         That is most calls: picking a package redraws the sidebar, and
         rebuilding under the cursor there sent it back to the top of the list.
         """
+        if (base := self._base_screen()) is None:
+            return
         panel = self.active
         shown = [p for p in (panel.packages if panel else []) if needle.lower() in p.lower()]
         # The count is the answer to "is my filter too narrow, or is it not
@@ -6196,23 +8209,25 @@ class MOABile(App):
         # that hid it would read as an app that is not on the device.
         total = len(panel.packages) if panel else 0
         drawing = shown[:PACKAGE_ROWS]
-        self.query_one("#pkghead", Static).update(
-            f"apps  ·  {len(shown)}/{total}"
-            + (f"  ·  {PACKAGE_ROWS} shown" if len(drawing) < len(shown) else "")
-            if panel else "apps  ·  no panel"
-        )
-        if not rows or (drawn := (panel.serial if panel else None, tuple(drawing))) == self._drawn:
+        with contextlib.suppress(NoMatches):
+            base.query_one("#pkghead", Static).update(
+                f"apps  ·  {len(shown)}/{total}"
+                + (f"  ·  {PACKAGE_ROWS} shown" if len(drawing) < len(shown) else "")
+                if panel else "apps  ·  no panel"
+            )
+            drawn = (panel.serial if panel else None, tuple(drawing))
+            if not rows or drawn == self._drawn:
+                self.mark_active()
+                return
+            self._drawn = drawn
+            lv = base.query_one("#packages", ListView)
+            lv.clear()
+            # extend, not a loop of append: append mounts one row at a time, and
+            # this is one mount for the whole list.
+            lv.extend(([ValueItem("", Text("(no app)", "dim"))] if panel else [])
+                      + [ValueItem(p, Text(p)) for p in drawing])
+            self._update_package_list_height()
             self.mark_active()
-            return
-        self._drawn = drawn
-        lv = self.query_one("#packages", ListView)
-        lv.clear()
-        # extend, not a loop of append: append mounts one row at a time, and
-        # this is one mount for the whole list.
-        lv.extend(([ValueItem("", Text("(no app)", "dim"))] if panel else [])
-                  + [ValueItem(p, Text(p)) for p in drawing])
-        self._update_package_list_height()
-        self.mark_active()
 
     @on(Input.Changed, "#filter")
     def filter_changed(self, event: Input.Changed) -> None:
@@ -6253,11 +8268,13 @@ class MOABile(App):
     async def choose_package(self, package: str) -> None:
         if not (panel := self.target()):
             return
-        panel.package = package or None
-        panel.write(f"app [b]{panel.package}[/]" if package else "[dim]no app selected")
+        want = package or None
+        panel.package = want
+        panel.write(f"app [b]{escape(want)}[/]" if want else "[dim]no app selected")
         self.sync_sidebar()
         await panel.package_chosen()
-        await panel.refresh_stats()
+        if panel.package == want:
+            await panel.refresh_stats()
 
     # ------------------------------------------------------ the active device
 
@@ -6267,20 +8284,57 @@ class MOABile(App):
         if panel := self.target():
             await panel.toggle_frida()
 
+    def _still_attached(self, panel: DevicePanel) -> bool:
+        return panel.still_attached
+
+    def _panel_still(self, panel: DevicePanel, pkg: str) -> bool:
+        return self._still_attached(panel) and panel.package == pkg
+
+    async def _prompt_tool_args(
+        self,
+        panel: DevicePanel,
+        pkg: str,
+        tool: str,
+        screen_cls: type[ArgsScreen],
+        attr: str,
+        placeholder: str,
+        history: list[str],
+    ) -> list[str] | None:
+        prompt = screen_cls(
+            f"{tool} arguments for {pkg}", getattr(panel, attr),
+            placeholder, panel.script_dir, history=history,
+        )
+        answer = await self.push_screen_wait(prompt)
+        panel.script_dir = prompt.local_dir
+        if answer is None or not self._panel_still(panel, pkg):
+            return None
+        setattr(panel, attr, answer)
+        try:
+            return shlex.split(answer)
+        except ValueError as exc:            # unbalanced quotes in the arguments
+            panel.fail(f"bad {tool} arguments: {exc}")
+            return None
+
     @work(group="action")
     async def action_frida_purge(self) -> None:
         """Take frida-server off the device entirely, binary and socket."""
+        has_clients = False
+        with contextlib.suppress(OSError):
+            has_clients = CLIENTS_CACHE.is_dir() and any(CLIENTS_CACHE.iterdir())
         if panel := self.active:
             await panel.purge_frida()
-        elif CLIENTS_CACHE.exists() and any(CLIENTS_CACHE.iterdir()):
+        elif has_clients:
             choice = await self.push_screen_wait(ConfirmScreen(
                 "purge local frida clients",
                 "delete all cached local client environments",
                 "cancel",
             ))
             if choice:
-                cleaned = purge_all_client_venvs()
-                DevicePanel.prune_cache("")
+                def _live_extras() -> set[str]:
+                    return DevicePanel._active_frida_versions("", self.panels)
+
+                cleaned = await purge_all_client_venvs(_live_extras)
+                await DevicePanel.prune_cache("", _live_extras)
                 self.notify(f"removed {cleaned} local client environment(s)")
         else:
             self.target()
@@ -6310,43 +8364,44 @@ class MOABile(App):
         """
         if not (panel := self.target()):
             return
-        if not panel.package:
+        if not (pkg := panel.package):
             panel.fail(NO_APP)
             return
         # -f, unless the app is up and attaching to it is what was wanted.
-        target, label = ["-f", panel.package], ""
+        target, label = ["-f", pkg], ""
         # `is not None` rather than truthiness: it says what is meant — there
         # is a pid or there is not — and it is what narrows pid to a string
         # for the argument list below.
         pid = await panel.app_pid()
-        if pid is not None and await self.push_screen_wait(ConfirmScreen(
-                f"frida on {panel.package}",
+        if not self._panel_still(panel, pkg):
+            return
+        if pid is not None:
+            attach = await self.push_screen_wait(ConfirmScreen(
+                f"frida on {pkg}",
                 f"attach to it as it runs, pid {pid}",
-                "spawn it again, for a script that has to be in before it starts")):
-            # The label, because the command line now says a number: the pane's
-            # border is where "which app is this" gets answered.
-            target, label = ["-p", pid], f"frida {panel.package} (pid {pid})"
-        prompt = FridaArgsScreen(
-            f"frida arguments for {panel.package}", panel.frida_args,
+                "spawn it again, for a script that has to be in before it starts"))
+            if not self._panel_still(panel, pkg):
+                return
+            if attach:
+                # The label, because the command line now says a number: the pane's
+                # border is where "which app is this" gets answered.
+                target, label = ["-p", pid], f"frida {pkg} (pid {pid})"
+        extra = await self._prompt_tool_args(
+            panel, pkg, "frida", FridaArgsScreen, "frida_args",
             "--codeshare user/script  -l script.js  -l /path/other.js",
-            panel.script_dir, history=self.frida_history,
+            self.frida_history,
         )
-        answer = await self.push_screen_wait(prompt)
-        panel.script_dir = prompt.local_dir
-        if answer is None:
+        if extra is None:
             return
-        panel.frida_args = answer
-        try:
-            extra = shlex.split(answer)
-        except ValueError as exc:            # unbalanced quotes in the arguments
-            panel.fail(f"bad frida arguments: {exc}")
-            return
-        if not await panel.ensure_frida():
+        if not await panel.ensure_frida() or not self._panel_still(panel, pkg):
             return
         if target[0] == "-p":            # attaching, so the app has to be awake
             await panel.wake_app()
+            if not self._panel_still(panel, pkg):
+                return
         frida_cmd = await panel.get_frida_cmd()
-        panel.start_tool([frida_cmd, "-D", panel.serial, *target, *extra], label)
+        if self._panel_still(panel, pkg):
+            panel.start_tool([frida_cmd, "-D", panel.serial, *target, *extra], label)
 
     @work(group="action")
     async def action_objection(self) -> None:
@@ -6373,37 +8428,38 @@ class MOABile(App):
         """
         if not (panel := self.target()):
             return
-        if not panel.package:
+        if not (pkg := panel.package):
             panel.fail(NO_APP)
             return
-        prompt = ObjectionArgsScreen(
-            f"objection arguments for {panel.package}", panel.objection_args,
+        extra = await self._prompt_tool_args(
+            panel, pkg, "objection", ObjectionArgsScreen, "objection_args",
             '--startup-command "android sslpinning disable"  --startup-script script.js',
-            panel.script_dir, history=self.objection_history,
+            self.objection_history,
         )
-        answer = await self.push_screen_wait(prompt)
-        panel.script_dir = prompt.local_dir
-        if answer is None:
+        if extra is None:
             return
-        panel.objection_args = answer
-        try:
-            extra = shlex.split(answer)
-        except ValueError as exc:            # unbalanced quotes in the arguments
-            panel.fail(f"bad objection arguments: {exc}")
+        frida_ok = await panel.ensure_frida()
+        if not self._panel_still(panel, pkg):
             return
-        if not await panel.ensure_frida():
+        if not frida_ok:
             panel.fail("objection needs frida-server on the device")
             return
-        if pid := await panel.app_pid():
+        pid = await panel.app_pid()
+        if not self._panel_still(panel, pkg):
+            return
+        if pid:
             # Running already, which on iOS is not the same as running now.
             await panel.wake_app()
         else:
-            panel.write(f"starting {panel.package}…")
-            if not await panel.launch_app():
+            panel.write(f"starting {pkg}…")
+            launched = await panel.launch_app()
+            if not self._panel_still(panel, pkg):
+                return
+            if not launched:
                 # Nothing here can start it: no launcher activity on android,
                 # no open(1) on the phone. Said now rather than after ten
                 # seconds of watching a process table that will not change.
-                panel.fail(f"{panel.package} cannot be started from here —"
+                panel.fail(f"{pkg} cannot be started from here —"
                            " open it on the device, then press o again")
                 return
             # Ten seconds, not five: a cold start on an older phone takes
@@ -6411,19 +8467,26 @@ class MOABile(App):
             # an app that was on its way.
             for _ in range(20):
                 await asyncio.sleep(0.5)
+                if not self._panel_still(panel, pkg):
+                    return
                 if pid := await panel.app_pid():
                     break
             else:
+                if not self._panel_still(panel, pkg):
+                    return
                 # What is left once the launch itself was accepted: a locked
                 # screen, or an app that goes straight back down again.
-                panel.fail(f"{panel.package} would not start — unlock the device,"
+                panel.fail(f"{pkg} would not start — unlock the device,"
                            " start it there, then press o again")
                 return
+        if not self._panel_still(panel, pkg):
+            return
         # The label, because the command line now says a number: the pane's
         # border is where "which app is this" gets answered.
         objection_cmd = await panel.get_objection_cmd()
-        panel.start_tool([objection_cmd, "-S", panel.serial, "-n", pid, "start", *extra],
-                         f"objection {panel.package} (pid {pid})")
+        if self._panel_still(panel, pkg):
+            panel.start_tool([objection_cmd, "-S", panel.serial, "-n", pid, "start", *extra],
+                             f"objection {pkg} (pid {pid})")
 
     def _panel_index(self, panel: DevicePanel) -> int:
         with contextlib.suppress(Exception):
@@ -6433,85 +8496,87 @@ class MOABile(App):
 
     def _spawn_mirror(self, panel: DevicePanel) -> bool:
         """Spawn the external screen mirroring process."""
+        panel._mirror_err.clear()
         i = self._panel_index(panel)
         try:
-            log_file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
-        except OSError:
-            log_file = None
-        stderr_dest = log_file if log_file is not None else subprocess.DEVNULL
-        try:
-            panel.mirror = subprocess.Popen(
+            proc = subprocess.Popen(
                 panel.mirror_argv(i), stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=stderr_dest, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
             )
         except OSError as exc:      # on PATH but not runnable: a bad shebang, no fork
-            if log_file:
-                with contextlib.suppress(OSError):
-                    log_file.close()
             panel.fail(f"{panel.mirror_tool}: {exc.strerror or exc}")
             return False
-        panel._mirror_log = log_file
-        return True
-
-    async def _mirror_worker(self, panel: DevicePanel) -> None:
-        """Async worker to verify prerequisites, start mirroring, and catch early exits."""
-        ready, err = await panel.mirror_ready()
-        if not ready:
-            panel.fail(f"{panel.mirror_tool}: {err}")
-            if panel.mirror_tool == "ioscpy":
-                panel.write("[bold yellow]To enable screen mirroring on iOS:[/]")
-                panel.write(
-                    "  1. In Sileo or Zebra, add: "
-                    "[b]https://lautarovculic.github.io/ioscpy-repo/[/]"
-                )
-                panel.write("  2. Install the package [b]'ioscpy'[/] (com.ioscpy.device)")
-                panel.write("  3. Respring the device, then press [b]w[/] again")
-            return
-        if not self._spawn_mirror(panel):
-            return
-        i = self._panel_index(panel)
-        pid = panel.mirror.pid if panel.mirror else "?"
-        panel.write(f"{panel.mirror_tool} window {i + 1} (pid {pid})")
+        panel.mirror = proc
+        drainer = threading.Thread(
+            target=_drain_pipe_lines, args=(proc.stderr, panel._mirror_err), daemon=True,
+        )
+        drainer.start()
+        panel._mirror_drainer = drainer
+        panel.write(f"{panel.mirror_tool} window {i + 1} (pid {proc.pid})")
         if panel.mirror_tool == "ioscpy":
             panel.write(
                 "[dim]tip: tap the iPhone screen once physically to enable mouse control[/]"
             )
-        # Check if the process exited immediately (e.g. handshake or connection failure)
-        await asyncio.sleep(0.4)
-        if panel.mirror and panel.mirror.poll() is not None:
-            code = panel.mirror.returncode
-            panel.mirror = None
-            err_detail = ""
-            log_file = getattr(panel, "_mirror_log", None)
-            if log_file:
-                with contextlib.suppress(OSError):
-                    log_file.seek(0)
-                    raw = log_file.read().decode(errors="replace").strip()
-                    if raw:
-                        err_detail = raw.splitlines()[-1]
-                with contextlib.suppress(OSError):
-                    log_file.close()
-                panel._mirror_log = None
-            panel.fail(f"{panel.mirror_tool} exited immediately (exit code {code})")
-            if err_detail:
-                panel.write(f"[dim]{panel.mirror_tool}: {escape(err_detail)}[/]")
-            if panel.mirror_tool == "ioscpy":
-                panel.write(
-                    "[dim]Ensure the ioscpy tweak is installed and the device was resprung[/]"
-                )
+        return True
+
+    async def _mirror_worker(self, panel: DevicePanel) -> None:
+        """Async worker to verify prerequisites, start mirroring, and catch early exits."""
+        if panel._mirror_starting:
+            return
+        panel._mirror_starting = True
+        try:
+            ready, err = await panel.mirror_ready()
+            if not self._still_attached(panel):
+                return
+            if not ready:
+                panel.fail(f"{panel.mirror_tool}: {err}")
+                if panel.mirror_tool == "ioscpy":
+                    panel.write("[bold yellow]To enable screen mirroring on iOS:[/]")
+                    panel.write(
+                        "  1. In Sileo or Zebra, add: "
+                        "[b]https://lautarovculic.github.io/ioscpy-repo/[/]"
+                    )
+                    panel.write("  2. Install the package [b]'ioscpy'[/] (com.ioscpy.device)")
+                    panel.write("  3. Respring the device, then press [b]w[/] again")
+                return
+            if not self._spawn_mirror(panel):
+                return
+            proc = panel.mirror
+            # Check if the process exited immediately (e.g. handshake or connection failure)
+            await asyncio.sleep(0.4)
+            if panel.mirror is proc and proc is not None and proc.poll() is not None:
+                code = proc.returncode
+                panel.mirror = None
+                if (drainer := panel._mirror_drainer) is not None:
+                    await asyncio.to_thread(drainer.join, 0.2)
+                    panel._mirror_drainer = None
+                err_detail = panel._mirror_err[-1] if panel._mirror_err else ""
+                panel.fail(f"{panel.mirror_tool} exited immediately (exit code {code})")
+                if err_detail:
+                    panel.write(f"[dim]{panel.mirror_tool}: {escape(err_detail)}[/]")
+                if panel.mirror_tool == "ioscpy":
+                    panel.write(
+                        "[dim]Ensure the ioscpy tweak is installed and the device was resprung[/]"
+                    )
+        finally:
+            panel._mirror_starting = False
 
     def action_mirror(self) -> None:
         """Toggle the external window that mirrors this device's screen."""
         if not (panel := self.target()):
             return
         if panel.mirror and panel.mirror.poll() is None:
-            reap(panel.mirror)
+            proc = panel.mirror
             panel.mirror = None
-            if getattr(panel, "_mirror_log", None):
-                with contextlib.suppress(Exception):
-                    panel._mirror_log.close()
-                panel._mirror_log = None
+            panel._mirror_drainer = None
+            panel._mirror_err.clear()
+            if self.is_running:
+                self.run_worker(lambda: _reap_force(proc), thread=True, group="reap")
+            else:
+                _reap_force(proc)
             panel.write(f"[dim]{panel.mirror_tool} closed")
+            return
+        if panel._mirror_starting:
             return
         if not shutil.which(panel.mirror_tool):
             panel.fail(f"{panel.mirror_tool} is not installed")
@@ -6519,10 +8584,7 @@ class MOABile(App):
         if self.is_running:
             self.run_worker(self._mirror_worker(panel), group="action")
         else:
-            if self._spawn_mirror(panel):
-                i = self._panel_index(panel)
-                pid = panel.mirror.pid if panel.mirror else "?"
-                panel.write(f"{panel.mirror_tool} window {i + 1} (pid {pid})")
+            self._spawn_mirror(panel)
 
     @work(group="action")
     async def action_shell(self) -> None:
@@ -6534,7 +8596,8 @@ class MOABile(App):
         if not (panel := self.target()):
             return
         argv, label = await panel.shell_argv()
-        panel.start_tool(argv, label)
+        if argv and self._still_attached(panel):
+            panel.start_tool(argv, label)
 
     @work(group="action")
     async def action_log(self) -> None:
@@ -6542,66 +8605,68 @@ class MOABile(App):
         if not (panel := self.target()):
             return
         if panel.stop_stream(panel.log_stream):
-            await panel.refresh_stats()
             return
-        # A pid is the whole filter, on both families, so an app that is not
-        # running has none — and being asked "only this app?" there offered a
-        # narrowing that could not be applied and quietly gave back the whole
-        # device anyway. Asked only where there is something to answer with.
-        pid = await panel.app_pid() if panel.package else None
-        if pid:
-            # Whole device or one app: both are wanted, and which one is not
-            # something to guess — a filter is invisible once it scrolls.
-            if await self.push_screen_wait(ConfirmScreen(
-                    f"{panel.log_stream} on {panel.serial}",
-                    f"only {panel.package}, pid {pid}",
-                    "everything on the device")):
-                # A pid is the precise way to name a process and the
-                # perishable one: the app restarting gets a new one, the
-                # filter then matches nothing at all, and a log gone quiet for
-                # that reason is worth knowing in advance of it happening.
-                panel.write(f"[dim]filtering on pid [b]{pid}[/] — an app that restarts"
-                            " gets a new one, so l twice to follow it[/]")
-            else:
-                pid = None
-        elif panel.package:
-            # Not installed is the one thing the app list knows for certain.
-            # No pid is every other case at once — the app is down, or the
-            # phone could not be asked because ssh is not up — and picking one
-            # of those to print would be a guess wearing a fact's clothes.
-            why = (f"{panel.package} is not installed on this device"
-                   if panel.package not in panel.packages else f"no pid for {panel.package}")
-            panel.write(f"[dim]{escape(why)}: the {panel.log_stream} is the whole device[/]")
-        # log_keep is what the tool could not be asked for: see log_command.
-        argv = await panel.log_command(pid or "")
-        panel.start_stream(panel.log_stream, *argv, keep=panel.log_keep)
+        if panel._log_busy or panel.log_stream in panel.starting:
+            return
+        panel._log_busy = True
+        try:
+            pkg = panel.package
+            # A pid is the whole filter, on both families, so an app that is not
+            # running has none — and being asked "only this app?" there offered a
+            # narrowing that could not be applied and quietly gave back the whole
+            # device anyway. Asked only where there is something to answer with.
+            pid = await panel.app_pid() if pkg else None
+            if not self._still_attached(panel) or panel.package != pkg:
+                return
+            if pid:
+                # Whole device or one app: both are wanted, and which one is not
+                # something to guess — a filter is invisible once it scrolls.
+                if await self.push_screen_wait(ConfirmScreen(
+                        f"{panel.log_stream} on {panel.serial}",
+                        f"only {pkg}, pid {pid}",
+                        "everything on the device")):
+                    # A pid is the precise way to name a process and the
+                    # perishable one: the app restarting gets a new one, the
+                    # filter then matches nothing at all, and a log gone quiet for
+                    # that reason is worth knowing in advance of it happening.
+                    panel.write(f"[dim]filtering on pid [b]{pid}[/] — an app that restarts"
+                                " gets a new one, so l twice to follow it[/]")
+                else:
+                    pid = None
+            elif pkg:
+                # Not installed is the one thing the app list knows for certain.
+                # No pid is every other case at once — the app is down, or the
+                # phone could not be asked because ssh is not up — and picking one
+                # of those to print would be a guess wearing a fact's clothes.
+                why = (f"{pkg} is not installed on this device"
+                       if pkg not in panel.packages else f"no pid for {pkg}")
+                panel.write(f"[dim]{escape(why)}: the {panel.log_stream} is the whole device[/]")
+            if not self._still_attached(panel) or panel.package != pkg:
+                return
+            # log_keep is what the tool could not be asked for: see log_command.
+            argv = await panel.log_command(pid or "")
+            if not self._still_attached(panel) or panel.package != pkg:
+                return
+            label = f"{panel.log_stream} · {pkg} (pid {pid})" if pid else panel.log_stream
+            panel.start_stream(panel.log_stream, *argv, keep=panel.log_keep, label=label)
+        finally:
+            panel._log_busy = False
 
-    @work(group="action")
-    async def action_filter_logs(self) -> None:
-        """Filter the active device's log stream by keyword."""
+    def action_filter_logs(self) -> None:
+        """Focus the log filter bar in the active device's log stream pane."""
         if not (panel := self.target()):
             return
-        filter_kw = await self.push_screen_wait(AskScreen(
-            "filter log stream by keyword",
-            panel.log_filter,
-            "case-insensitive · leave empty to show all lines",
-            history=self.filter_history,
-        ))
-        if filter_kw is None:
+        if not (pane := panel.active_stream_pane()):
+            self.notify("no log stream open — press l first", severity="warning")
             return
-        panel.log_filter = filter_kw.strip()
-        if panel.log_filter:
-            panel.write(
-                f"[bold cyan]log filter:[/] showing lines matching [b]{escape(panel.log_filter)}[/]"
-            )
-        else:
-            panel.write("[dim]log filter cleared: showing all lines[/]")
-        await panel.refresh_stats()
+        if panel.active_pane is not pane:
+            panel.select_pane(pane)
+        pane.focus_filter()
 
     def action_leave_terminal(self) -> None:
         """Return keyboard focus from the terminal pane to the panel."""
         if isinstance(self.focused, TerminalPane):
-            self.focused.action_leave()
+            self.focused.action_leave_terminal()
 
     def action_files(self) -> None:
         """Browse the device and push or pull files."""
@@ -6616,12 +8681,16 @@ class MOABile(App):
         picker = ScriptScreen(panel.local_dir, panel.installs)
         path = await self.push_screen_wait(picker)
         panel.local_dir = picker.side.path       # the browser reopens where it was
-        if not path:
+        if not path or not self._still_attached(panel):
             return
         if not await self.push_screen_wait(ConfirmScreen(
                 f"install {path}", f"install it on {panel.serial}", "cancel")):
             return
+        if not self._still_attached(panel):
+            return
         rc, out = await panel.install(path)
+        if not self._still_attached(panel):
+            return
         if rc != 0:
             panel.fail(out)
             return
@@ -6635,36 +8704,41 @@ class MOABile(App):
         """Save the selected app off the device: the apk files, or a repacked ipa."""
         if not (panel := self.target()):
             return
-        if not panel.package:
+        if not (pkg := panel.package):
             panel.fail(NO_APP)
             return
         picker = ScriptScreen(panel.local_dir, panel.installs, pick_dir=True)
         dest = await self.push_screen_wait(picker)
         panel.local_dir = picker.side.path
-        if dest:
-            existing = await panel.existing_exports(dest)
-            names = ", ".join(f.name for f in existing)
-            if existing and not await self.push_screen_wait(ConfirmScreen(
-                f"overwrite {names} in {dest}?", "overwrite", "cancel",
-            )):
-                panel.write("[dim]export cancelled — existing file not overwritten")
-                return
-            await panel.save_app(dest)
+        if not dest or not self._still_attached(panel):
+            return
+        existing = await panel.existing_exports(dest, pkg=pkg)
+        if not self._still_attached(panel):
+            return
+        names = ", ".join(f.name for f in existing)
+        if existing and not await self.push_screen_wait(ConfirmScreen(
+            f"overwrite {names} in {dest}?", "overwrite", "cancel",
+        )):
+            panel.write("[dim]export cancelled — existing file not overwritten")
+            return
+        if self._still_attached(panel):
+            await panel.save_app(dest, pkg=pkg)
 
     @work(group="action")
     async def action_clear_app_data(self) -> None:
         """Clear all data for the selected app without uninstalling it."""
         if not (panel := self.target()):
             return
-        if not panel.package:
+        if not (pkg := panel.package):
             panel.fail(NO_APP)
             return
         if not await self.push_screen_wait(ConfirmScreen(
-                f"clear data for {panel.package} on {panel.serial}?",
+                f"clear data for {pkg} on {panel.serial}?",
                 "wipe all app data and cache (keep app installed)",
                 "cancel")):
             return
-        await panel.clear_app_data()
+        if self._still_attached(panel):
+            await panel.clear_app_data(pkg=pkg)
 
     @work(group="action")
     async def action_info(self) -> None:
@@ -6686,30 +8760,49 @@ class MOABile(App):
         for as long as it took to give up, timeout included.
         """
         with contextlib.suppress(Exception):
-            subprocess.run(cmd, input=text.encode("utf-8"), timeout=2, check=False)
+            subprocess.run(
+                cmd, input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, timeout=2, check=False,
+            )
 
     def copy_to_clipboard(self, text: str) -> None:
         """Copy text to clipboard via OSC 52, pbcopy (macOS), or Linux clipboard tools."""
         super().copy_to_clipboard(text)
         if sys.platform == "darwin":
             cmd = ["pbcopy"]
-        elif shutil.which("wl-copy"):
+        elif os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
             cmd = ["wl-copy"]
-        elif shutil.which("xclip"):
+        elif os.environ.get("DISPLAY") and shutil.which("xclip"):
             cmd = ["xclip", "-selection", "clipboard"]
-        elif shutil.which("xsel"):
+        elif os.environ.get("DISPLAY") and shutil.which("xsel"):
             cmd = ["xsel", "--clipboard", "--input"]
         else:
             return
         # copy_to_clipboard is Textual's own sync override, called from key
         # handlers — it cannot await, so the blocking helper above goes to a
         # thread instead of running straight on the event loop.
-        self.run_worker(lambda: self._clipboard_via(cmd, text), thread=True)
+        self.run_worker(
+            lambda: self._clipboard_via(cmd, text),
+            thread=True, group="clipboard", exclusive=True,
+        )
+
+    @staticmethod
+    def _stream_pane_for(widget: Any) -> StreamPane | None:
+        node: object = widget
+        while node is not None:
+            if isinstance(node, StreamPane):
+                return node
+            node = getattr(node, "parent", None)
+        return None
 
     def action_clean(self) -> None:
-        """Empty the active panel's log."""
-        if panel := self.target():
-            panel.query_one(f"#log-{panel.uid}", RichLog).clear()
+        """Empty the active log stream pane or the device panel log."""
+        if (sp := self._stream_pane_for(self._focused_widget())) is not None:
+            sp.clear()
+        elif panel := self.target():
+            if (lp := panel._main_log()) is not None:
+                lp.clear()
             panel.log_history.clear()
 
     # ----------------------------------------------------------- this interface
@@ -6741,86 +8834,78 @@ class MOABile(App):
             self.action_show_help_panel()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        try:
-            focused = self.focused
-        except (ScreenStackError, AttributeError):
-            focused = None
-        if isinstance(focused, (Input, TextArea)):
+        focused = self._focused_widget()
+        if isinstance(focused, Input):
             return False
-        if isinstance(focused, TerminalPane):
+        if isinstance(focused, TerminalPane) and focused.running:
             return action in ("leave_terminal",)
+        if action == "filter_logs":
+            return bool((panel := self.active) and panel.active_stream_pane())
         return super().check_action(action, parameters)
 
     @on(events.TextSelected)
     def on_text_selected(self, _event: events.TextSelected) -> None:
         """Copy-on-select across all widgets supporting Textual selection."""
         if (text := self.screen.get_selected_text()):
-            self.copy_to_clipboard(text)
-            self.notify(f"copied selection ({len(text)} chars)")
-
-    def on_mouse_up(self, _event: events.MouseUp) -> None:
-        try:
-            focused = self.focused
-        except (ScreenStackError, AttributeError):
-            focused = None
-        if isinstance(focused, TextArea) and focused.selected_text:
-            text = focused.selected_text
-            self.copy_to_clipboard(text)
-            self.notify(f"copied selection ({len(text)} chars)")
+            self._copy_and_notify(text)
 
     def on_key(self, event: events.Key) -> None:
-        try:
-            focused = self.focused
-        except (ScreenStackError, AttributeError):
-            focused = None
-        if isinstance(focused, (Input, TextArea)):
+        focused = self._focused_widget()
+        if isinstance(focused, Input):
             return
         key = event.key.lower()
-        panel = self.active
-        if key in ("ctrl+c", "ctrl+shift+c", "shift+ctrl+c"):
+        if key not in ("ctrl+c", "ctrl+shift+c", "shift+ctrl+c", "escape"):
+            return
+        base = self._base_screen()
+        panel = self.active if (base is not None and self.screen is base) else None
+        if key != "escape":
             if panel:
-                if panel.term.running and panel.term.has_selection:
-                    text = panel.term.get_selected_text()
-                    if text:
-                        self.copy_to_clipboard(text)
-                        self.notify(f"copied selection ({len(text)} chars)")
+                active = panel.active_pane
+                if (isinstance(active, TerminalPane) and active.running
+                        and active.has_selection and (text := active.get_selected_text())):
+                    self._copy_and_notify(text)
+                    event.stop()
+                    event.prevent_default()
+                    return
+                for lp in panel.query(LogPane):
+                    sp = self._stream_pane_for(lp)
+                    if sp is not None and sp.has_class("-inactive"):
+                        continue
+                    if lp.has_selection and (text := lp.get_selected_text()):
+                        self._copy_and_notify(text)
                         event.stop()
                         event.prevent_default()
                         return
-                with contextlib.suppress(NoMatches):
-                    log_pane = panel.query_one(LogPane)
-                    if log_pane.has_selection:
-                        text = log_pane.get_selected_text()
-                        if text:
-                            self.copy_to_clipboard(text)
-                            self.notify(f"copied selection ({len(text)} chars)")
-                            event.stop()
-                            event.prevent_default()
-                            return
-            if (sel := self.screen.get_selected_text()):
-                self.copy_to_clipboard(sel)
-                self.notify(f"copied selection ({len(sel)} chars)")
+            if base is not None and (sel := self.screen.get_selected_text()):
+                self._copy_and_notify(sel)
                 event.stop()
                 event.prevent_default()
             elif key != "ctrl+c" and panel:
-                log_txt = "\n".join(panel.log_history)
-                if log_txt:
-                    self.copy_to_clipboard(log_txt)
-                    self.notify(f"copied panel log ({len(log_txt)} chars)")
+                if (sp := self._stream_pane_for(focused)) is not None:
+                    with contextlib.suppress(NoMatches):
+                        if stream_txt := "\n".join(
+                            ln.text.rstrip() for ln in sp.log_view.lines
+                        ):
+                            self._copy_and_notify(stream_txt, "log stream")
+                            event.stop()
+                            event.prevent_default()
+                            return
+                if log_txt := "\n".join(panel.log_history):
+                    self._copy_and_notify(log_txt, "panel log")
                     event.stop()
                     event.prevent_default()
         elif key == "escape":
             cleared = False
             if panel:
-                if panel.term.running and panel.term.has_selection:
-                    panel.term.clear_selection()
+                active = panel.active_pane
+                if isinstance(active, TerminalPane) and active.running and active.has_selection:
+                    active.clear_selection()
                     cleared = True
-                with contextlib.suppress(NoMatches):
-                    log_pane = panel.query_one(LogPane)
-                    if log_pane.has_selection:
-                        log_pane.clear_selection()
+                for lp in panel.query(LogPane):
+                    if lp.has_selection:
+                        lp.clear_selection()
                         cleared = True
-            if self.screen.get_selected_text():
+            if base is not None and self.screen.get_selected_text():
                 self.screen.clear_selection()
                 cleared = True
             if cleared:
@@ -6833,17 +8918,38 @@ class MOABile(App):
         session, a log stream and a mirroring window, and q is next to every
         other key.
         """
-        busy = [what for what, on in (
-            ("a tool", any(p.term.running and p.term.exited is None for p in self.panels)),
-            ("a log", any(p.streams for p in self.panels)),
-            ("a mirror", any(p.mirror and p.mirror.poll() is None for p in self.panels)),
-        ) if on]
-        leaving = f"stop {' and '.join(busy)}, then exit" if busy else "exit"
-        if not await self.push_screen_wait(ConfirmScreen("quit moabile", leaving, "stay")):
+        if self._quitting:
             return
-        for p in self.panels:
-            await p.shutdown()
-        self.exit()
+        self._quitting = True
+        cancelled = True
+        try:
+            busy = [what for what, on in (
+                ("a tool", any(isinstance(t, TerminalPane) and t.running and t.exited is None
+                               for p in self.panels for t in p.panes)),
+                ("a log", any(p.streams for p in self.panels)),
+                ("a mirror", any(p.mirror and p.mirror.poll() is None for p in self.panels)),
+            ) if on]
+            leaving = f"stop {' and '.join(busy)}, then exit" if busy else "exit"
+            if not await self.push_screen_wait(ConfirmScreen("quit moabile", leaving, "stay")):
+                return
+            cancelled = False
+            await asyncio.gather(*(p.shutdown() for p in self.panels), return_exceptions=True)
+            await self._await_reapers()
+            self.exit()
+        finally:
+            if cancelled:
+                self._quitting = False
+
+    async def _await_reapers(self) -> None:
+        await asyncio.gather(
+            *(w.wait() for w in list(self.workers) if w.group == "reap"),
+            return_exceptions=True,
+        )
+
+    async def on_unmount(self) -> None:
+        if self._filtering is not None:
+            self._filtering.stop()
+        await self._await_reapers()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -6855,9 +8961,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     if argv is None:
         argv = sys.argv[1:]
-    if {"-h", "--help"} & set(argv):
+    if argv in (["-h"], ["--help"]):
         print(USAGE)
-    elif {"-V", "--version"} & set(argv):
+    elif argv in (["-V"], ["--version"]):
         print(f"moabile {VERSION}")
     elif argv:
         print(f"moabile takes no arguments: {shlex.join(argv)}\n\n{USAGE}", file=sys.stderr)

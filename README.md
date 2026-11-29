@@ -1,21 +1,21 @@
 # MOABile — mother of all mobile
 
 [![PyPI](https://img.shields.io/pypi/v/moabile.svg)](https://pypi.org/project/moabile/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/bertifrancesco/MOABile/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20iOS-brightgreen.svg)](#)
-[![Tested on: Kali Linux](https://img.shields.io/badge/tested%20on-Kali%20Linux-557C94.svg?logo=kalilinux&logoColor=white)](#)
-[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)](#)
+![Platform](https://img.shields.io/badge/platform-Android%20%7C%20iOS-brightgreen.svg)
+![Tested on: Kali Linux](https://img.shields.io/badge/tested%20on-Kali%20Linux-557C94.svg?logo=kalilinux&logoColor=white)
+![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen.svg)
 
 A multi-device terminal UI for mobile app testing.
 Android over `adb`, jailbroken iOS over usbmux and ssh, both at the same time,
 each attached device in its own panel.
 
-![MOABile Multi-Device Interface](assets/screenshot_devices.svg)
+![MOABile Multi-Device Interface](https://raw.githubusercontent.com/bertifrancesco/MOABile/main/assets/screenshot_devices.svg)
 
 <p align="center">
-  <img src="assets/screenshot_splash.svg" width="49%" alt="MOABile Splashscreen" />
-  <img src="assets/screenshot_filemanager.svg" width="49%" alt="Dual-Pane File Manager" />
+  <img src="https://raw.githubusercontent.com/bertifrancesco/MOABile/main/assets/screenshot_splash.svg" width="49%" alt="MOABile Splashscreen" />
+  <img src="https://raw.githubusercontent.com/bertifrancesco/MOABile/main/assets/screenshot_filemanager.svg" width="49%" alt="Dual-Pane File Manager" />
 </p>
 
 It does not reimplement the toolchain: it drives `adb`, `scrcpy`,
@@ -109,14 +109,14 @@ pip install -r requirements.txt
 python3 moabile.py
 ```
 
-Python 3.10 or newer, and Textual 6.2 or newer — the floor `requirements.txt`
-names, and the oldest release the suite passes on. Linux and macOS: it needs a
-real pty, so it does not run on Windows outside WSL.
+Python 3.10 or newer, with Textual 6.10 or newer and pyte 0.8.0 or newer — the
+floor `requirements.txt` names, and the oldest releases the suite passes on.
+Linux and macOS: it needs a real pty, so it does not run on Windows outside WSL.
 
 Tested and fully verified on **Kali Linux** (`x86_64`).
 
-No arguments and no options — `--help` says as much as there is to say, and
-everything else is a key inside.
+No arguments and no options — `--help` and `-V` / `--version` say as much as there is to say,
+and everything else is a key inside.
 
 ## Tools it drives
 
@@ -149,7 +149,7 @@ gate does not let you through — there would be nothing past it to do.
 | `b` | the side**b**ar, on and off | `u` | ssh **u**ser for this device |
 | `f` | **f**rida-server, on and off | `p` | **p**urge frida (device & client venvs) |
 | `s` | **s**pawn the app under frida, or attach | `k` | clear this panel's log |
-| `o` | explore the app with **o**bjection | `/` | filter log stream by keyword |
+| `o` | explore the app with **o**bjection | `/` | focus log filter in active log pane |
 | `w` | mirror the screen in a **w**indow | `x` | wipe app data (without uninstall) |
 | `t` | **t**erminal on the device | `v` | save an s**v**g of the interface |
 | `l` | stream the device **l**og | `m` | dark/light **m**ode |
@@ -198,10 +198,26 @@ none of this: a process there runs whether it is on screen or not.
 picker to select a local `--startup-script`. Parameters are validated and remembered per device
 panel.
 
+Both the Frida (`s`) and Objection (`o`) argument prompts support **Saved Argument Presets**:
+- **`Ctrl+S` Save Preset**: Saves the current argument line under a name (for example, a combined
+  `-l bypass-secure-flag.js -l root-bypass.js --codeshare akabe1/ssl-pinning` group).
+- **`Ctrl+P` Preset Picker**: Opens the saved presets for the active tool (`frida` or `objection`):
+  `Enter` replaces the input with the selected preset, `a` appends it to combine presets, `d`
+  deletes a preset after confirmation, and `Esc` / `q` closes the picker.
+- **Opt-In Storage**: Presets live in `$XDG_CONFIG_HOME/moabile/presets.json`
+  (`~/.config/moabile/presets.json`), created only when you explicitly save a preset and removed
+  automatically when the last preset is deleted.
+
 Text selection and clipboard integration are available across all panels:
 - **Copy on Select Everywhere**: Dragging the mouse highlights text and immediately copies
   it to the system clipboard upon release with a toast confirmation — across device command
-  and event logs, terminal sessions, and modal text viewers.
+  and event logs, and terminal sessions.
+- **Multi-Pane Tabbed Tools & Logs (`t`, `s`, `o`, `l`)**: Open multiple concurrent panes per
+  device (Frida, Objection, shells, and live `logcat`/`syslog` streams). Switch between active
+  tabs via the clickable bottom tab selector or `F6` / `F7`, and close individual tabs via `×`
+  or middle-click.
+- **Resizable Bottom Pane (`t`, `s`, `o`, `l`)**: Drag the horizontal divider bar above an active
+  tool or log pane up or down to adjust its height relative to the top command log (opens at 50%).
 - **Interactive Terminal Scrolling (`t`, `s`, `o`)**: Scroll through terminal history with the
   mouse wheel or `Shift+PageUp`, `Shift+PageDown`, `Shift+Home`, and `Shift+End`. Any keypress
   instantly snaps the viewport back to the active prompt.
@@ -222,16 +238,17 @@ and custom Frida version installs) support terminal-style Readline command histo
   only in RAM for the running session and is never written to disk. Passwords (`secret=True`)
   are strictly excluded from history.
 
-The device log, `l`, is pinned to the app's pid rather than its name: `logcat`
-is asked for `--pid`, and on iOS `idevicesyslog` has no pid filter at all — its
+The device log, `l`, opens in its own tabbed pane pinned to the app's pid rather than its name:
+`logcat` is asked for `--pid`, and on iOS `idevicesyslog` has no pid filter at all — its
 `-p` matches process *names*, and a process merely named something similar
 comes with it — so the pid is applied here, on the bracket every syslog line
 carries after the process name. Which is why the whole-device-or-one-app
 question comes up only while the app is running: with no pid there is no
 filter to be had, so the stream is the whole device and the panel says why.
-`/` filters the active stream in real time by keyword. Mouse selection across
-log lines highlights and immediately copies the selected text to the clipboard,
-with drag auto-scroll allowing selection across the full buffer.
+The log pane includes an inline live `/` filter bar (re-filtering already-buffered lines in real
+time with `↑`/`↓` history and match counts, shown in the key bar when a log stream pane is
+open). Mouse selection across both device and stream logs highlights and immediately copies the
+selected text to the clipboard, with drag auto-scroll allowing selection across the full buffer.
 
 Inside the file browser (`d`): `p` push host → device, `l` pull device → host, `a`
 jumps to the app's own data directory and `h` back to where the device side
@@ -245,11 +262,15 @@ device at the top, and lists its installed packages at the bottom.
 
 ## Nothing is left behind
 
-Not a design goal that happened to fall out — the point. Nothing is written to
-disk between runs: no config, no history, no selected app, no ssh account.
-What you were looking at is a record of the work, and this is a tool for leaving
-none of that. The single exception is the frida-server download, cached one
-version deep where caches go.
+Not a design goal that happened to fall out — the point. Nothing of an engagement is written
+to disk between runs: no command history, no selected app, no ssh account, no device list.
+What you were looking at is a record of the work, and this is a tool for leaving none of that.
+The only disk state outside runtime is strictly opt-in or cache:
+- `$XDG_CACHE_HOME/moabile` (`~/.cache/moabile`) caches `frida-server` downloads and per-version
+  client virtual environments — all removable at once with `p`.
+- `$XDG_CONFIG_HOME/moabile/presets.json` (`~/.config/moabile/presets.json`) holds your named
+  Frida/Objection argument presets if you choose to save any with `Ctrl+S`. Never created
+  otherwise, and unlinked automatically once the last preset is deleted with `d`.
 
 While an iOS panel is open, ssh's multiplexing socket lives in the temporary
 directory — an empty file holding no data of yours, unlinked when the panel
@@ -263,8 +284,8 @@ Headless, driven by fake tools on `PATH`, no device required:
 python3 test_moabile.py
 ```
 
-It prints a `PASS` line per check and `all good` at the end. Run it as a script,
-not under pytest: the module executes the suite on import. One copy at a time —
+It prints a `PASS` line per check and `all good` at the end. Run it directly as a script
+(not under pytest). One copy at a time —
 it opens real local ports for the usb tunnel, so two runs at once collide.
 
 Coverage (100% statement coverage):
@@ -288,4 +309,4 @@ and it is yours to have permission for.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/bertifrancesco/MOABile/blob/main/LICENSE).

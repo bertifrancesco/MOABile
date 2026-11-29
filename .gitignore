@@ -5,8 +5,13 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .coverage
+.coverage.*
+htmlcov/
+coverage.xml
+venv/
 .DS_Store
 *.swp
 build/
 dist/
 *.egg-info/
+/moabile*.svg

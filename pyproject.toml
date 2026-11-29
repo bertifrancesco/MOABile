@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "moabile"
-version = "1.3.1"
+dynamic = ["version"]
 description = "Mother of All Mobile — TUI for Android and iOS mobile app security assessment"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Francesco Berti", email = "berti.francesco@proton.me"}
 ]
@@ -45,8 +46,8 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
-    "textual>=6.2",
-    "pyte",
+    "textual>=6.10",
+    "pyte>=0.8.0",
 ]
 
 [project.urls]
@@ -60,3 +61,6 @@ moabile = "moabile:main"
 
 [tool.setuptools]
 py-modules = ["moabile"]
+
+[tool.setuptools.dynamic]
+version = {attr = "moabile.VERSION"}
